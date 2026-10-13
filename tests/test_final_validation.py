@@ -32,8 +32,38 @@ def _isolate() -> tempfile.TemporaryDirectory:
     return tmp
 
 
-def _wait_terminal(store, workspace, op_id, task_id, timeout=15.0) -> dict:
-    """Wait until the operation and its linked task reach a terminal state."""
+def _is_low_frequency_cpu() -> bool:
+    """Detect low-frequency CPUs (2 GHz or less, or single-core)."""
+    import os
+    try:
+        cpu_count = os.cpu_count() or 1
+        try:
+            with open("/proc/cpuinfo", encoding="utf-8") as handle:
+                content = handle.read()
+                for line in content.splitlines():
+                    if line.startswith("cpu MHz"):
+                        try:
+                            mhz = float(line.split(":", 1)[1].strip())
+                            if mhz < 2000.0:  # < 2 GHz
+                                return True
+                        except ValueError:
+                            pass
+        except OSError:
+            pass
+        return cpu_count <= 2
+    except Exception:
+        return False
+
+
+def _wait_terminal(store, workspace, op_id, task_id, timeout=None) -> dict:
+    """Wait until the operation and its linked task reach a terminal state.
+
+    On low-frequency CPUs (2 GHz or single-core), use extended timeout to allow
+    for slower model inference and system operations.
+    """
+    if timeout is None:
+        timeout = 60.0 if _is_low_frequency_cpu() else 15.0
+
     deadline = time.time() + timeout
     while time.time() < deadline:
         operation = store.get_operation(op_id)
