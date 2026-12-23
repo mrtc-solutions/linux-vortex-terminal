@@ -30,6 +30,8 @@ CAPABILITIES: dict[str, str] = {
 
 # Capabilities whose tasks need a validated specialist, never a generic model.
 SPECIALIST_CAPABILITIES = ("coding", "security_coding", "security_analysis", "ids_risk")
+# These judge evidence, so they return findings. Written code is plain text.
+FINDINGS_CAPABILITIES = SPECIALIST_CAPABILITIES[1:]
 
 SPECIALIST_SETTINGS = {
     "coding": "local_ai_specialist_coding",

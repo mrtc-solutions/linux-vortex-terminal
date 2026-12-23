@@ -26,6 +26,7 @@ from tests.fake_ollama import SSH_LOG, FakeOllama, finding, findings
 GENERAL, TINY = "qwen3:0.6b", "gemma3:270m"
 NEXUS, SLIPS = "FableForge-AI/nexus-security:latest", "stratosphere/qwen2.5-1.5b-slips-immune-risk:latest"
 SUMMARY = "smollm2:360m"
+CODER, CYBER = "qwen2.5-coder:0.5b", "hf.co/Nitishsharma9/CyberCoder-0.5B:latest"
 EVIDENCE = [{"kind": "log", "source": "auth.log", "content": SSH_LOG}]
 ASK = "Assess this log for a brute-force attack"
 
@@ -688,6 +689,8 @@ class AuditRegressionTests(Base):
 
 
 class HostileReplyAndContentionTests(Base):
+    installed = (*Base.installed, CODER, CYBER)
+
     BIG = '{"summary":"s","findings":[],"assumptions":[],"missing_evidence":[],"next_steps":[],"confidence":%s}'
 
     def test_unparseable_replies_are_rejected_without_a_crash(self) -> None:
@@ -734,6 +737,48 @@ class HostileReplyAndContentionTests(Base):
         thread.join()
         self.assertEqual(("answered", []), (run["state"], run["fallbacks"]))
         self.assertEqual(GENERAL, run["result"]["participants"][0]["model"])
+
+    def test_a_coding_specialist_returns_code_not_findings(self) -> None:
+        self.approve(CODER, "coding")
+        self.fake.replies[CODER] = "def add(a, b):\n    return a + b"
+        run = self.run_mode("auto", "Write a Python function named add that returns the sum of a and b.", None)
+        self.assertEqual(("answered", "specialist", "coding"), (run["state"], run["mode"], run["task_type"]), run["result"])
+        self.assertIn("return a + b", run["result"]["answer"])
+        self.assertIsNone(run["result"]["findings"])
+        self.assertIsNone(self.fake.chats[-1].get("format"))
+        self.assertNotIn("No evidence was supplied", self.fake.chats[-1]["messages"][-1]["content"])
+
+    def test_council_on_code_says_that_it_reviews_for_vulnerabilities(self) -> None:
+        for name in (CODER, CYBER):
+            self.approve(name, "coding", "security_coding")
+            self.fake.replies[name] = findings()
+        run = self.run_mode("council", "Review this Python function", [{"kind": "code", "content": "def f(): pass"}])
+        self.assertEqual(("answered", "security_coding"), (run["state"], run["task_type"]), run["result"])
+        self.assertIn("not written code", run["mode_reason"])
+
+    def test_the_model_is_told_the_allowed_values(self) -> None:
+        packet = ev.build_packet("q", EVIDENCE, task_type="security_analysis")
+        system = orchestrator._messages(packet, ev.FINDINGS_SCHEMA, None)[0]["content"]
+        for value in ev.CATEGORIES + ev.SEVERITIES:
+            self.assertIn(value, system)
+        self.assertLess(ev.estimate_tokens(system), 480)  # the packet budget reserves 520 for framing
+
+    def test_an_exact_quote_of_repetitive_evidence_is_not_repetition(self) -> None:
+        log = "\n".join(f"sshd[81{n}]: Failed password for root from 203.0.113.9 port 4{n}122 ssh2" for n in range(6))
+        packet = ev.build_packet("q", [{"kind": "log", "content": log}])
+        self.assertTrue(ev.validate_reply(findings(finding(quote=log)), packet, schema=ev.FINDINGS_SCHEMA)["ok"])
+        looping = "the host is safe and the host is fine " * 12
+        self.assertIn("reply repeats itself", ev.validate_reply(findings(summary=looping), packet, schema=ev.FINDINGS_SCHEMA)["errors"])
+
+    def test_a_looping_model_is_a_bad_reply_not_an_outage(self) -> None:
+        self.assertEqual("repetition", OllamaClient._error(500, "prediction aborted, token repeat limit reached").kind)
+        self.approve(GENERAL, "general")
+        self.approve(TINY, "general", ms=9000)
+        with mock.patch.object(local_runtime, "infer", side_effect=OllamaError("repetition", "looped")):
+            run = self.run_mode("fast", "hello", None)
+            result = local_benchmark.run_benchmark(self.store, self.settings, GENERAL, ["general"])["results"]["general"]
+        self.assertEqual(("failed", []), (run["state"], run["fallbacks"]))
+        self.assertEqual((0, 5), (result["passed"], result["total"]))
 
     def test_waiting_and_stopping_do_not_lower_a_models_score(self) -> None:
         run = mock.Mock(cancel=threading.Event(), store=self.store)

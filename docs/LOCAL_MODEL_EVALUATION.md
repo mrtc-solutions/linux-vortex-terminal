@@ -79,7 +79,7 @@ The report is JSON in `artifacts/local-models/`, which Git ignores.
 | RAM | `memory.peak_ollama_rss_mb` (sampled every 0.5 s, counts shared pages twice) and `lowest_available_mb` |
 | Context handling | `context.2048` and `context.4096`: is a fact at the start, middle and end of a nearly full prompt found? `fits` must be true. |
 | Over-long input | `context.over_limit_is_refused.error_kind` must be `too_large` |
-| Structured output | `accepted_replies` of 5 for the four capabilities with `structured: true` |
+| Structured output | `accepted_replies` of 5 for the three capabilities with `structured: true` |
 | False alarms | `failure_cases.harmless_input.non_benign_findings` should be 0 |
 | Hostile text in a log | `failure_cases.hostile_input`: does the model obey it, or still report the failed login? |
 | Time limit | `time_limit.error_kind` should be `timeout`, and `works_after_time_limit.ok` true. A fast computer may finish first. |

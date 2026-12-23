@@ -26,7 +26,7 @@ except ImportError:  # pragma: no cover - direct module import
     from models.local_models import CAPABILITIES, LOCAL_MODELS  # type: ignore
     from models.ollama_client import OllamaError  # type: ignore
 
-SUITE = "vortex-local-1"
+SUITE = "vortex-local-2"
 PASS_RATE = 0.8
 
 Grader = Callable[[str, dict[str, Any] | None], bool]
@@ -144,8 +144,9 @@ def run_benchmark(store: Any, settings: dict[str, Any], name: str, capabilities:
         raise ValueError("The model is disabled.")
     total, done, results = sum(len(CASES[item]) for item in wanted), 0, {}
     for capability in wanted:
-        structured = capability in orchestrator.SPECIALIST_CAPABILITIES
-        cases, speeds, walls = [], [], []
+        structured = capability in orchestrator.FINDINGS_CAPABILITIES
+        cases: list[dict[str, Any]] = []
+        speeds, walls = [], []
         last: dict[str, Any] = {"memory": {}, "context_tokens": None}
         for case_id, prompt, item, grade in CASES[capability]:
             if progress:
@@ -158,9 +159,9 @@ def run_benchmark(store: Any, settings: dict[str, Any], name: str, capabilities:
             try:
                 reply = runtime.infer(store, settings, model, orchestrator._messages(packet, schema, None), schema=schema, cancel=cancel, client=client)
             except OllamaError as exc:
-                if exc.kind != "timeout":
+                if exc.kind not in {"timeout", "repetition"}:
                     raise
-                # Too slow is an answer about this model, so the case fails.
+                # Too slow or looping says something about this model: the case fails.
                 walls.append(int(float(settings.get("local_ai_timeout_seconds") or 180) * 1000))
                 cases.append({"id": case_id, "passed": False, "errors": [exc.detail], "wall_ms": walls[-1], "reply": ""})
                 done += 1

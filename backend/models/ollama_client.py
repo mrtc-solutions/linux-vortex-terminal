@@ -33,7 +33,7 @@ _MAX_TEXT_CHARS = 64 * 1024
 
 class OllamaError(RuntimeError):
     """``kind``: unavailable, timeout, cancelled, not_found, memory, busy,
-    http_error, invalid_response, too_large, blocked."""
+    http_error, invalid_response, too_large, blocked, repetition."""
 
     def __init__(self, kind: str, detail: str) -> None:
         super().__init__(detail)
@@ -216,6 +216,8 @@ class OllamaClient:
         lowered = message.lower()
         if status == 404 or re.search(r"\bmodel\b.{0,200}\bnot found\b", lowered):  # not "llama-server binary not found"
             kind = "not_found"
+        elif "repeat limit" in lowered:  # Ollama stopped a model that was looping
+            kind = "repetition"
         elif "memory" in lowered:
             kind = "memory"
         else:

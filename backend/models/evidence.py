@@ -232,6 +232,10 @@ def repetition_ratio(text: str) -> float:
     return round(1 - len(set(windows)) / len(windows), 3) if len(windows) >= 8 else 0.0
 
 
+def _flat(text: str) -> str:
+    return " ".join(text.lower().split())
+
+
 def _fraction(value: Any) -> bool:
     """0 to 1. Compares without ``float()``, which fails on a huge integer."""
     return bool(0 <= value <= 1)
@@ -301,7 +305,9 @@ def validate_reply(text: str, packet: dict[str, Any], *, schema: dict[str, Any] 
             errors += _conforms(data, schema)[:6]
     # In JSON, measure the values: key names repeat in every finding by design.
     passages = list(_strings(data)) if data is not None else [text]
-    if any(repetition_ratio(passage) > 0.35 for passage in passages):
+    # Copying repetitive evidence, such as similar log lines, is a correct quote.
+    copied = _flat(packet_text(packet))
+    if any(repetition_ratio(passage) > 0.35 and _flat(passage) not in copied for passage in passages):
         errors.append("reply repeats itself")
     # Decode JSON escapes before looking for identifiers.
     readable = json.dumps(data, ensure_ascii=False) if data is not None else text

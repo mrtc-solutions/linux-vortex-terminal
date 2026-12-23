@@ -19,7 +19,7 @@ NAME = "qwen3:0.6b"
 class BenchmarkScriptTests(unittest.TestCase):
     def setUp(self) -> None:
         self.fake = FakeOllama({NAME: "digest"})
-        self.addCleanup(self.fake.server.server_close)
+        self.addCleanup(self.fake.close)  # server_close alone leaks a thread that polls a reused fd
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.output = Path(folder.name) / "report.json"

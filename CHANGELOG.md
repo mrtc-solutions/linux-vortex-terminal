@@ -26,6 +26,12 @@
   lowers its score; a locked database no longer leaves a run active; a benchmark
   case that is too slow fails instead of aborting the benchmark; a slow answer no
   longer replaces the run selected in the Local AI window.
+- Fixes found by running the real models: a coding specialist returns code
+  instead of being forced into a findings form; models are told which categories
+  and severities exist, instead of seeing only `benign`; an exact quote of
+  repetitive log lines is no longer rejected as repetition; a model that Ollama
+  stops for looping counts as a bad reply, not as an outage. The benchmark suite
+  is now `vortex-local-2`.
 - Added the `Local model evaluation` workflow, which runs each registered model
   with real inference. It approves nothing.
 - Added `scripts/benchmark_local_model.py`, `docs/LOCAL_MODEL_EVALUATION.md` and

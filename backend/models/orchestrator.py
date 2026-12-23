@@ -26,11 +26,11 @@ for _alias in ("models.orchestrator", "backend.models.orchestrator"):
 
 try:
     from . import evidence as ev, fuzzy, local_registry as registry, local_runtime as runtime, router
-    from .local_models import CAPABILITIES, SPECIALIST_CAPABILITIES, SPECIALIST_SETTINGS, canonical_name
+    from .local_models import CAPABILITIES, FINDINGS_CAPABILITIES, SPECIALIST_CAPABILITIES, SPECIALIST_SETTINGS, canonical_name
     from .ollama_client import OllamaError
 except ImportError:  # pragma: no cover - direct module import
     from models import evidence as ev, fuzzy, local_registry as registry, local_runtime as runtime, router  # type: ignore
-    from models.local_models import CAPABILITIES, SPECIALIST_CAPABILITIES, SPECIALIST_SETTINGS, canonical_name  # type: ignore
+    from models.local_models import CAPABILITIES, FINDINGS_CAPABILITIES, SPECIALIST_CAPABILITIES, SPECIALIST_SETTINGS, canonical_name  # type: ignore
     from models.ollama_client import OllamaError  # type: ignore
 
 MODES = ("auto", "fast", "specialist", "council")
@@ -47,7 +47,7 @@ _ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 _ROLE_PROMPT = {
     "general": "You answer questions for a Linux operator. Be accurate and brief.",
-    "classification": "You classify text. Answer with the label and one short reason.",
+    "classification": "You classify text. Answer with the label only, unless the task asks for more.",
     "summarization": "You summarise the supplied text. Add no fact that is not in it.",
     "coding": "You are a programming assistant. Be precise and brief.",
     "security_coding": "You review code for vulnerabilities.",
@@ -60,7 +60,9 @@ _RULES = ("You are advisory: you cannot run commands and must never claim that y
 _FINDINGS_RULES = (
     "Reply with one JSON object. Report only what the evidence shows. For every finding, evidence_refs lists the ids "
     "(for example E1) and evidence_quote is copied exactly, character for character, from that evidence. "
-    "Use category benign when the evidence shows normal activity. Confidence is a number from 0 to 1. "
+    # Ollama forces the format, but does not tell the model which values exist.
+    f"category is one of: {', '.join(ev.CATEGORIES)}. severity is one of: {', '.join(ev.SEVERITIES)}. "
+    "Use benign only for normal, harmless activity. Confidence is a number from 0 to 1. "
     "List what you assumed and what evidence is missing. Keep every string short.")
 
 
@@ -102,6 +104,9 @@ def choose_mode(request: str, *, requested: str, task: dict[str, Any], models: l
     if kind not in SPECIALIST_CAPABILITIES:
         note = " A cross-check was requested, but Council reviews evidence; select COUNCIL to force it." if _CROSS_CHECK.search(request) else ""
         return {"mode": "fast", "reason": f"FAST is adequate: {task['reason']}.{note}", "automatic": True}
+    if kind not in FINDINGS_CAPABILITIES:
+        note = " COUNCIL compares findings and cannot cross-check written code." if _CROSS_CHECK.search(request) else ""
+        return {"mode": "specialist", "reason": f"SPECIALIST: {task['reason']}, which needs a validated specialist.{note}", "automatic": True}
     reviewers = len(eligible(models, kind))
     wants_review = bool(_CROSS_CHECK.search(request)) or (high_risk and evidence_count > 0)
     why = "a cross-check was requested" if _CROSS_CHECK.search(request) else "the evidence comes from a high-risk operation"
@@ -312,6 +317,11 @@ def _participate(run: Run, settings: dict[str, Any], model: dict[str, Any], role
         try:
             reply = runtime.infer(run.store, settings, model, messages + extra, schema=schema, timeout=limit, deadline=deadline, cancel=run.cancel)
         except OllamaError as exc:
+            if exc.kind == "repetition":  # a bad reply, not an unavailable model
+                run.step(role, model, "rejected", attempt, error=exc.detail)
+                run.event("rejected", f"Reply from {model['name']} was rejected: {exc.detail}.", role=role, model=model["name"])
+                problems = "reply repeats itself"
+                continue
             run.step(role, model, exc.kind, attempt, error=exc.detail)
             run.event("inference_failed", f"{model['name']} could not answer: {exc.detail}", role=role, model=model["name"], error_kind=exc.kind)
             if exc.kind not in {"cancelled", "busy"}:  # not this model's fault
@@ -431,11 +441,12 @@ def _specialist(run: Run, settings: dict[str, Any], models: list[dict[str, Any]]
     model = ranked[0]
     run.event("model_selected", f"{model['name']} was selected as specialist for {CAPABILITIES[packet['task_type']].lower()}.", model=model["name"], routing=model["routing"])
     try:
-        answer = _participate(run, settings, model, "specialist", packet, schema=ev.FINDINGS_SCHEMA)
+        schema = ev.FINDINGS_SCHEMA if packet["task_type"] in FINDINGS_CAPABILITIES else None
+        answer = _participate(run, settings, model, "specialist", packet, schema=schema)
     except _Failed as exc:
         return {"state": "cancelled" if exc.kind == "cancelled" else "failed",
                 "message": f"The specialist {model['name']} did not produce a usable result: {exc.detail} No other model was substituted."}
-    return {"state": "answered", "answer": _report(answer["data"]), "findings": answer["data"], "participants": [answer], "notes": answer["warnings"]}
+    return {"state": "answered", "answer": _report(answer["data"]) if schema else answer["text"], "findings": answer["data"], "participants": [answer], "notes": answer["warnings"]}
 
 
 def _council_text(comparison: dict[str, Any], primary: str, reviewer: str) -> str:
@@ -553,7 +564,8 @@ def orchestrate(store: Any, settings: dict[str, Any], request: str, *, mode: str
     """Run one task through the selected mode and return the full record.
 
     ``output``: ``advisory`` asks FAST for the small advisory object used by the
-    planner views. SPECIALIST and COUNCIL always return structured findings.
+    planner views. SPECIALIST and COUNCIL return structured findings, except
+    that a coding specialist returns its code as text.
     """
     requested, origin = resolve_requested(store, settings, mode, conversation_id)
     run = Run(store, source=source, requested=requested, request=request, conversation_id=conversation_id, task_id=task_id, cancel=cancel, run_id=run_id)
@@ -571,9 +583,12 @@ def orchestrate(store: Any, settings: dict[str, Any], request: str, *, mode: str
         # specialist capability; security analysis is the general one.
         if chosen != "fast" and task["task_type"] not in SPECIALIST_CAPABILITIES:
             task = {"task_type": "security_analysis", "reason": f"{chosen.upper()} reviews evidence as security analysis when no other specialty applies"}
+        elif chosen == "council" and task["task_type"] not in FINDINGS_CAPABILITIES:
+            task = {"task_type": "security_coding", "reason": "COUNCIL compares findings, not written code, so it reviews code for vulnerabilities"}
+            decision = {**decision, "reason": f"{decision['reason']} {task['reason']}."}
         run.row.update({"mode": chosen, "mode_reason": decision["reason"], "task_type": task["task_type"]})
         run.event("mode_selected", decision["reason"], mode=chosen, requested=requested, requested_by=origin, task_type=task["task_type"])
-        if chosen != "fast" and not items:
+        if chosen != "fast" and not items and task["task_type"] in FINDINGS_CAPABILITIES:
             # The operator's own words are the only evidence there is.
             items = [{"kind": "operator_statement", "source": "operator message", "content": request}]
         output_tokens = int(settings.get("local_ai_max_output_tokens") or 384)

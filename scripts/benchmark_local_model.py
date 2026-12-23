@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import platform
+import re
 import statistics
 import sys
 import tempfile
@@ -138,7 +139,7 @@ def evaluate(store: Any, settings: dict[str, Any], name: str, capabilities: list
             def work(capability: str = capability) -> dict[str, Any]:
                 result = local_benchmark.run_benchmark(store, settings, name, [capability], progress=lambda case, *_: log(f"{case} ..."))["results"][capability]
                 rows = _cases(store, name, capability)
-                structured = capability in orchestrator.SPECIALIST_CAPABILITIES
+                structured = capability in orchestrator.FINDINGS_CAPABILITIES
                 return {**result, "structured": structured, "accepted_replies": sum(not row["errors"] for row in rows), "cases": rows}
             report["quality"][capability] = attempt(work)
 
@@ -167,6 +168,12 @@ def _cases(store: Any, name: str, capability: str) -> list[dict[str, Any]]:
     return json.loads(row[0]) if row else []
 
 
+def _gist(reply: str) -> str:
+    """What a failed reply said, in one line."""
+    findings = re.findall(r'"title":\s*"([^"]{0,60})|"category":\s*"(\w+)|"severity":\s*"(\w+)', reply)
+    return " ".join(filter(None, (part for match in findings for part in match))) or " ".join(reply.split())[:80]
+
+
 def summary(report: dict[str, Any]) -> str:
     lines = [f"\n{report['model']}  digest {str(report['digest'])[:12]}  Ollama {report['ollama']}"]
     load = report["cold_load"]
@@ -179,6 +186,9 @@ def summary(report: dict[str, Any]) -> str:
         walls += [case["wall_ms"] for case in item["cases"]]
         extra = f", valid JSON {item['accepted_replies']}/{item['total']}" if item["structured"] else ""
         lines.append(f"  {capability:<18} {item['passed']}/{item['total']}{extra}, median {item['metrics']['median_ms']} ms, max {item['metrics']['max_ms']} ms, {item['metrics']['tokens_per_second']} tokens/s")
+        for case in item["cases"]:
+            if not case["passed"]:
+                lines.append(f"      {case['id']}: {'; '.join(case['errors'][:1]) or 'wrong answer: ' + _gist(case['reply'])}")
     if walls:
         lines.append(f"All cases: median {int(statistics.median(walls))} ms, slowest {max(walls)} ms")
     for size in ("2048", "4096"):
