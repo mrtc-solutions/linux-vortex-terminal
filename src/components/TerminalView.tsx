@@ -1,7 +1,7 @@
 /* Vortex Terminal — REAL orchestration surface. Every run calls the loopback
    Python sidecar (plan -> Guardian -> execute -> observe). Nothing is staged. */
 import React, { useState, useEffect, useRef } from 'react';
-import { TerminalLine, FuzzyConsensusResult } from '../types/terminal';
+import { TerminalLine, FuzzyConsensusResult, VerificationRecord } from '../types/terminal';
 import { sound } from '../services/soundEffects';
 import {
   Sparkles,
@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import {
   ApiError, JsonRecord, OperationDocument, TurnResult,
-  getModels, getSystemHealth, stopAll, getConversation, getTask, getOperation,
+  apiGet, getModels, getSystemHealth, stopAll, getConversation, getTask, getOperation,
 } from '../services/vortexApi';
 import { startTurn, watchOperation, watchReview, persistConversationId, conversationId } from '../services/turnRunner';
 import { AI_MODES, getLocalAi, getLocalAiRun, localAiAction, newRunId, orchestrationNote, splitModePrefix } from '../services/localAi';
@@ -24,6 +24,7 @@ import { advisorySummary, guardianSummary, toFuzzyConsensus } from '../services/
 import { detectRuntime } from '../services/runtime';
 import { isWeb } from '../services/runtimeState';
 import { setActiveAi } from '../services/activeAi';
+import { VerificationPanel } from './VerificationPanel';
 import { getProviders } from '../services/vortexApi';
 
 interface TerminalViewProps {
@@ -196,6 +197,8 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
               type: message.role === 'user' ? 'input' : 'output', content: String(message.content || '') };
             const result = [line];
             const meta = asRecord(message.meta);
+            const verification = asRecord(meta.verification);
+            if (verification.record_id) line.verification = verification as unknown as VerificationRecord;
             if (message.role === 'user' || (!meta.operation_id && !meta.task_id)) return result;
             try {
               let operationId = String(meta.operation_id || '');
@@ -357,7 +360,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [history, isProcessing]);
 
-  const appendOperationLines = (operation: OperationDocument, rawCommand: string) => {
+  const appendOperationLines = (operation: OperationDocument, rawCommand: string, verification?: VerificationRecord) => {
     const rendered = commandOutput(operation);
     appendLines([{
       id: `output-${Date.now()}-${Math.floor(Math.random() * 100000)}`,
@@ -365,6 +368,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
       type: rendered.exitCode === 0 ? 'output' : 'error',
       content: rendered.text,
       rawCommand,
+      verification,
       tableData: rendered.table,
       meta: {
         modelName: `operation ${String(operation.status || 'finished')}`,
@@ -384,6 +388,21 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
       appendLines([reviewLine(String(operation.id), review, rawCommand)]);
       followReview(String(operation.id), conversationId(), rawCommand);
     }
+  };
+
+  const appendVerifiedOperation = async (operation: OperationDocument, rawCommand: string) => {
+    let verification: VerificationRecord | undefined;
+    if (operation.id) {
+      try {
+        const payload = await apiGet<{ record?: VerificationRecord }>(
+          `/api/intelligence/records/operation/${encodeURIComponent(String(operation.id))}`,
+        );
+        if (payload.record && typeof payload.record.record_id === 'string') verification = payload.record;
+      } catch {
+        /* no verification record for this operation — show observed output only */
+      }
+    }
+    appendOperationLines(operation, rawCommand, verification);
   };
 
   const runRealTurn = async (trimmed: string) => {
@@ -492,12 +511,14 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
             + `(contribution: ${contribution}, mode: ${String(arbitration.arbitration_mode || 'LOCAL')})`,
         });
       }
+      const verificationRecord = asRecord(turn.verification);
       lines.push({
         id: `conv-${Date.now()}`,
         timestamp: new Date().toLocaleTimeString(),
         type: ok ? 'output' : 'error',
         content: reply,
         rawCommand: trimmed,
+        verification: verificationRecord.record_id ? verificationRecord as unknown as VerificationRecord : undefined,
         meta: {
           modelName: providerLabel,
           executionTimeMs: ai.latency_ms ? Number(ai.latency_ms) : Date.now() - started,
@@ -572,7 +593,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
           onOpenPopup('approvals', {
             plan: plan as JsonRecord, guardian,
             mutation: { operation: final as JsonRecord, approvalToken: String(plan.approval_token || '') },
-            onApproved: (done: OperationDocument) => appendOperationLines(done, trimmed),
+            onApproved: (done: OperationDocument) => void appendVerifiedOperation(done, trimmed),
             onRejected: () => appendLines([{
               id: `rej-${Date.now()}`, timestamp: new Date().toLocaleTimeString(),
               type: 'warning', content: 'Plan rejected by operator. Nothing was executed.', rawCommand: trimmed,
@@ -580,7 +601,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
           });
           return;
         }
-        appendOperationLines(final, trimmed);
+        await appendVerifiedOperation(final, trimmed);
       } catch (err) {
         appendLines([{
           id: `watch-${Date.now()}`, timestamp: new Date().toLocaleTimeString(),
@@ -949,6 +970,9 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
                 {line.content}
               </div>
             )}
+
+            {/* 6. Evidence-grounded verification trail (collapsed by default) */}
+            {line.verification?.record_id && <VerificationPanel record={line.verification} />}
           </div>
         ))}
 

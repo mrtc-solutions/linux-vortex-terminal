@@ -1247,6 +1247,11 @@ class Store:
         except ImportError:
             from workspace import ensure_schema
         ensure_schema(self)
+        try:
+            from .intelligence.storage import ensure_schema as ensure_intelligence_schema
+        except ImportError:
+            from intelligence.storage import ensure_schema as ensure_intelligence_schema  # type: ignore
+        ensure_intelligence_schema(self)
 
     def reconcile_stale_operations(self) -> int:
         """Close operations that a previous sidecar left mid-flight.
@@ -1540,6 +1545,14 @@ class Store:
             db.execute("DELETE FROM sessions WHERE COALESCE(ended_at,started_at) < ?", (history_cutoff,))
             db.execute("COMMIT")
         result = {"history_deleted": len(old_ops), "sessions_deleted": old_sessions, "operation_outputs_redacted": output_pruned, "history_days": history_days, "output_days": output_days}
+        try:
+            try:
+                from .intelligence.storage import prune as prune_intelligence
+            except ImportError:
+                from intelligence.storage import prune as prune_intelligence  # type: ignore
+            result.update(prune_intelligence(self, history_cutoff))
+        except Exception:
+            pass
         self.append_audit("retention_pruned", result)
         return result
 
@@ -5977,6 +5990,67 @@ class VortexHandler(BaseHTTPRequestHandler):
                 self._write(data)
                 return
             if path == "/api/audit/verify": return self._json(200, {"audit": self.store.verify_audit()})
+            if path == "/api/intelligence/profiles":
+                try:
+                    try:
+                        from .intelligence.profiles import profile_catalog
+                    except ImportError:
+                        from intelligence.profiles import profile_catalog  # type: ignore
+                    return self._json(200, {"profiles": profile_catalog()})
+                except Exception as exc:
+                    return self._json(500, {"error": {"code": "intelligence_error", "message": str(exc)[:200]}})
+            if path == "/api/intelligence/models":
+                try:
+                    try:
+                        from .intelligence.governance import approved_models
+                    except ImportError:
+                        from intelligence.governance import approved_models  # type: ignore
+                    load_settings = _load("config").load_settings
+                    return self._json(200, approved_models(load_settings(), store=self.store))
+                except Exception as exc:
+                    return self._json(500, {"error": {"code": "intelligence_error", "message": str(exc)[:200]}})
+            if path == "/api/intelligence/records":
+                try:
+                    try:
+                        from .intelligence.storage import list_records
+                    except ImportError:
+                        from intelligence.storage import list_records  # type: ignore
+                    return self._json(200, {"records": list_records(self.store, 20)})
+                except Exception as exc:
+                    return self._json(500, {"error": {"code": "intelligence_error", "message": str(exc)[:200]}})
+            if path == "/api/intelligence/feedback":
+                try:
+                    try:
+                        from .intelligence.storage import list_feedback
+                    except ImportError:
+                        from intelligence.storage import list_feedback  # type: ignore
+                    return self._json(200, {"feedback": list_feedback(self.store, 50)})
+                except Exception as exc:
+                    return self._json(500, {"error": {"code": "intelligence_error", "message": str(exc)[:200]}})
+            if path.startswith("/api/intelligence/records/operation/"):
+                try:
+                    try:
+                        from .intelligence.storage import get_record_for_operation
+                    except ImportError:
+                        from intelligence.storage import get_record_for_operation  # type: ignore
+                    record = get_record_for_operation(self.store, path.rsplit("/", 1)[-1])
+                    if record is None:
+                        return self._json(404, {"error": {"code": "not_found", "message": "no verification record for this operation"}})
+                    return self._json(200, {"record": record})
+                except Exception as exc:
+                    return self._json(500, {"error": {"code": "intelligence_error", "message": str(exc)[:200]}})
+            if path.startswith("/api/intelligence/records/"):
+                try:
+                    try:
+                        from .intelligence.storage import get_record
+                    except ImportError:
+                        from intelligence.storage import get_record  # type: ignore
+                    record = get_record(self.store, path.rsplit("/", 1)[-1])
+                    if record is None:
+                        return self._json(404, {"error": {"code": "not_found", "message": "intelligence record not found"}})
+                    return self._json(200, {"record": record})
+                except Exception as exc:
+                    return self._json(500, {"error": {"code": "intelligence_error", "message": str(exc)[:200]}})
             if path.startswith("/api/plans/"):
                 plan = self.store.get_plan(path.rsplit("/", 1)[-1])
                 if not plan:
@@ -6528,6 +6602,85 @@ class VortexHandler(BaseHTTPRequestHandler):
                     )
                     return self._json(201, {"saved": True, "feedback": rec})
                 return self._json(201, {"saved": True})
+            if path == "/api/intelligence/verify":
+                objective = body.get("objective") or body.get("request")
+                if not isinstance(objective, str) or not objective.strip():
+                    raise ValueError("objective must be a non-empty string")
+                load_settings = _load("config").load_settings
+                settings = load_settings()
+                # Only records actually stored by the deterministic pipeline may
+                # become observed execution evidence. Never accept model- or
+                # caller-fabricated tool outputs, Guardian verdicts or calculations.
+                stored_operation = None
+                stored_plan = None
+                derived_guardian = None
+                supplied_op = body.get("operation")
+                if isinstance(supplied_op, dict) and isinstance(supplied_op.get("id"), str):
+                    stored_operation = self.store.get_operation(supplied_op["id"])
+                supplied_plan = body.get("plan")
+                if isinstance(supplied_plan, dict) and isinstance(supplied_plan.get("id"), str):
+                    stored_plan = self.store.get_plan(supplied_plan["id"])
+                    if stored_plan:
+                        stored_plan = dict(stored_plan)
+                        stored_plan.pop("approval_token", None)
+                        try:
+                            try:
+                                from .security.guardian import evaluate as guardian_evaluate
+                            except ImportError:
+                                from security.guardian import evaluate as guardian_evaluate  # type: ignore
+                            engagement = self.store.get_engagement(stored_plan.get("engagement_id")) if stored_plan.get("engagement_id") else None
+                            derived_guardian = guardian_evaluate(stored_plan, settings, engagement)
+                        except Exception:
+                            derived_guardian = None
+                conversation_id = self._optional_str(body, "conversation_id")
+                if conversation_id and self.workspace and not self.workspace.get_conversation(conversation_id):
+                    conversation_id = None
+                try:
+                    try:
+                        from .intelligence.engine import IntelligenceEngine
+                    except ImportError:
+                        from intelligence.engine import IntelligenceEngine  # type: ignore
+                    engine = IntelligenceEngine()
+                    record = engine.analyse(
+                        objective.strip()[:8000],
+                        settings=settings,
+                        explicit_profile=self._optional_str(body, "profile"),
+                        operation=stored_operation,
+                        plan=stored_plan,
+                        guardian=derived_guardian,
+                        user_files=body.get("user_files") if isinstance(body.get("user_files"), list) else None,
+                        application_records=body.get("application_records") if isinstance(body.get("application_records"), list) else None,
+                        retrieved_documents=body.get("retrieved_documents") if isinstance(body.get("retrieved_documents"), list) else None,
+                        requires_verification=self._flag(body, "requires_verification"),
+                        store=self.store,
+                        conversation_id=conversation_id,
+                    )
+                except Exception as exc:
+                    return self._json(500, {"error": {"code": "intelligence_error", "message": str(exc)[:240]}})
+                return self._json(200, {
+                    "record": record.to_dict(),
+                    "answer": record.synthesis.answer if record.synthesis else "",
+                    "verification_status": (record.triangulation.outcome if record.triangulation else "INSUFFICIENT_EVIDENCE"),
+                })
+            if path == "/api/intelligence/feedback":
+                try:
+                    try:
+                        from .intelligence.feedback import FeedbackEngine
+                    except ImportError:
+                        from intelligence.feedback import FeedbackEngine  # type: ignore
+                    if self._flag(body, "reviewed"):
+                        raise ValueError("reviewed feedback requires explicit human review, not direct API submission")
+                    feedback = FeedbackEngine(self.store).record(
+                        record_id=self._text(body, "record_id"),
+                        category=self._text(body, "category"),
+                        comment=self._optional_str(body, "comment") or "",
+                        rating=int(body["rating"]) if body.get("rating") is not None else None,
+                        claim_ids=body.get("claim_ids") if isinstance(body.get("claim_ids"), list) else None,
+                        evidence_ids=body.get("evidence_ids") if isinstance(body.get("evidence_ids"), list) else None,
+                    )
+                except ValueError as exc:
+                    return self._json(400, {"error": {"code": "bad_request", "message": str(exc)[:200]}})
+                return self._json(201, {"saved": True, "feedback": feedback})
             if path == "/api/feedback":
                 rating = self._bounded_int(body, "rating", 1, 1, 5)
                 correction = redact(self._optional_str(body, "correction") or "")[:2000]

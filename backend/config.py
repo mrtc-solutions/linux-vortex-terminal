@@ -78,6 +78,11 @@ DEFAULTS = {
     "local_ai_specialist_ids": "",
     "first_run_complete": False,
     "host_tool_access": False,
+    # Evidence-grounded intelligence: uses only installed models approved
+    # through the existing model governance system; never downloads or upgrades.
+    "intelligence_enabled": True,
+    "intelligence_approved_models": "",  # optional comma-separated operator allow-list
+    "intelligence_model_timeout_seconds": 90,
     # Authorized remote desktop. Transports default to verified TLS; plaintext
     # VNC needs this deployment-level opt-in *and* a per-session acknowledgement.
     "remote_desktop_allow_unencrypted": False,
