@@ -98,10 +98,10 @@ python3 -m unittest tests.test_intelligence_engine -v          # 35/35 pass
 python3 -m unittest tests.test_intelligence_engine \
     tests.test_local_orchestrator tests.test_local_real_inference \
     tests.test_conversation_routing -q                         # 153 run, all pass (6 real-Ollama skipped)
-python3 -m unittest discover -s tests -p 'test_*.py' -q        # 830/901 pass (65 dist/index.html env failures, 6 real-Ollama skipped)
+python3 -m unittest discover -s tests -p 'test_*.py' -q        # 901 run, all pass (6 real-Ollama skipped)
 ```
 
-**Pre-existing environment failures (unrelated to this feature):** tests that require `dist/index.html` (`npm run build` / Electron packaging; `node_modules` and `dist` are absent in this checkout). `tsc --noEmit` could not run because `node_modules` is absent; TypeScript changes were checked statically. Six tests requiring a live Ollama server with real models are skipped here (CI runs them).
+With `npm install --ignore-scripts && npm run build` the full Python suite is 901/901 passing (6 real-Ollama tests skipped). Six tests requiring a live Ollama server with real models are skipped here; CI runs them. `npm test`, `npm run typecheck` and `npm run lint` all pass.
 
 ## 6. Honest limitation — real model inference blocked in Arena
 
