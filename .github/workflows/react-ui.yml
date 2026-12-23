@@ -53,7 +53,7 @@ jobs:
       - name: Download real test model (not a fixture)
         run: |
           mkdir -p "$RUNNER_TEMP/vortex-model"
-          curl --fail --location --retry 3 'https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories15M-q4_0.gguf' -o "$RUNNER_TEMP/vortex-model/stories15M-q4_0.gguf"
+          curl --fail --location --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 30 --max-time 300 'https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories15M-q4_0.gguf' -o "$RUNNER_TEMP/vortex-model/stories15M-q4_0.gguf"
           echo "VORTEX_REAL_MODEL=$RUNNER_TEMP/vortex-model/stories15M-q4_0.gguf" >> "$GITHUB_ENV"
       - name: All eleven release gates, no skipped checks
         run: xvfb-run -a sh -c 'openbox >/tmp/vortex-openbox.log 2>&1 & python3 scripts/release_gates.py'
