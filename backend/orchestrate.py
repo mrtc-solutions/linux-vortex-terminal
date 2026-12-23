@@ -174,6 +174,88 @@ def _start_operation(workspace: Any, executor: Any, task_id: str, plan: dict[str
         raise
 
 
+def _intelligence_available(settings: dict[str, Any], store: Any = None) -> bool:
+    """True only when the setting is on and an approved local model is installed."""
+    if settings.get("intelligence_enabled") is False:
+        return False
+    try:
+        try:
+            from .intelligence.governance import approved_models
+        except ImportError:
+            from intelligence.governance import approved_models  # type: ignore
+        return bool(approved_models(settings, store=store).get("eligible"))
+    except Exception:
+        return False
+
+
+def _orchestrator_owns_review(store: Any, settings: dict[str, Any], plan: dict[str, Any],
+                             operation: dict[str, Any], task: dict[str, Any] | None = None) -> bool:
+    """True when the local AI orchestrator is the designated reviewer of an operation."""
+    try:
+        try:
+            from .models import local_registry, orchestrator
+        except ImportError:
+            from models import local_registry, orchestrator  # type: ignore
+        override = settings.get("local_ai_task_mode") or local_registry.session_mode(
+            store, f"plan:{plan.get('id')}")
+        owns, _, _ = orchestrator.takes_over(
+            store, settings, override, (task or {}).get("conversation_id"),
+            str(plan.get("request") or ""), 1,
+        )
+        return bool(owns)
+    except Exception:
+        return False
+
+
+def _run_intelligence(objective: str, *, settings: dict[str, Any], workspace: Any = None,
+                      store: Any = None, conversation: dict[str, Any] | None = None,
+                      plan: dict[str, Any] | None = None,
+                      operation: dict[str, Any] | None = None,
+                      guardian: dict[str, Any] | None = None,
+                      conversation_id: str | None = None,
+                      message_id: str | None = None,
+                      operation_id: str | None = None,
+                      explicit_profile: str | None = None,
+                      requires_verification: bool = False) -> dict[str, Any] | None:
+    """Best-effort evidence-grounded analysis using existing local models.
+
+    Never touches planning, Guardian or execution. A failure here never
+    prevents the deterministic turn from completing.
+    """
+    try:
+        try:
+            from .intelligence.engine import IntelligenceEngine
+            from .intelligence.profiles import select_profile
+        except ImportError:
+            from intelligence.engine import IntelligenceEngine  # type: ignore
+            from intelligence.profiles import select_profile  # type: ignore
+        profile = select_profile(
+            objective, explicit_profile=explicit_profile,
+            has_operation_evidence=bool(operation and operation.get("commands")),
+            requires_verification=requires_verification,
+        )
+        if profile.profile_id == "creative" and not requires_verification:
+            return None
+        engine = IntelligenceEngine()
+        record = engine.analyse(
+            objective,
+            settings=settings,
+            explicit_profile=explicit_profile,
+            plan=plan,
+            operation=operation,
+            guardian=guardian,
+            conversation=conversation,
+            store=store or (workspace.store if workspace else None),
+            conversation_id=conversation_id,
+            message_id=message_id,
+            operation_id=operation_id,
+            requires_verification=requires_verification,
+        )
+        return record.to_dict()
+    except Exception:
+        return None
+
+
 def _conversation_turn(workspace: Any, request: str, conversation: dict[str, Any], settings: dict[str, Any]) -> dict[str, Any]:
     """Pure conversation: AI provider and arbitration layer.
 
@@ -223,6 +305,41 @@ def _conversation_turn(workspace: Any, request: str, conversation: dict[str, Any
         "historical_contribution": result.get("historical_contribution") or "none",
         "orchestration": result.get("orchestration"),
     }
+    verification = None
+    # When the local orchestrator owns this turn it already ran its own
+    # evidence-grounded review. Running a second model pass or replacing the
+    # reply would violate the single-authority rule and lose its verification.
+    orchestrator_owned = bool(result.get("orchestration"))
+    if (not orchestrator_owned and result.get("state") == "responded"
+            and workspace and _intelligence_available(settings, store=workspace.store)):
+        try:
+            try:
+                from .intelligence.profiles import select_profile
+            except ImportError:
+                from intelligence.profiles import select_profile  # type: ignore
+            profile = select_profile(request, requires_verification=settings.get("intelligence_verify_conversation", True) is True)
+            if profile.profile_id in {"research", "data_analysis", "coding", "cybersecurity", "operational_recommendation"}:
+                verification = _run_intelligence(
+                    request, settings=settings, workspace=workspace,
+                    conversation=conversation, conversation_id=conversation["id"],
+                    requires_verification=True,
+                )
+                if verification and verification.get("synthesis", {}).get("answer"):
+                    reply = verification["synthesis"]["answer"]
+                    consulted = [
+                        f"{item.get('provider')}:{item.get('model')}"
+                        for item in (verification.get("models_consulted") or [])
+                        if item.get("state") == "responded"
+                    ]
+                    meta["ai"]["intelligence_verification"] = True
+                    meta["ai"]["provider"] = "vortex-intelligence"
+                    meta["ai"]["provider_name"] = "Vortex Evidence Synthesis"
+                    meta["ai"]["model"] = ", ".join(consulted) or "deterministic-only"
+                    meta["ai"]["mode"] = "local"
+        except Exception:
+            verification = None
+    if verification:
+        meta["verification"] = verification
     assistant = workspace.add_message(conversation["id"], "vortex", reply, meta)
     if result.get("arbitration") and workspace:
         try:
@@ -250,6 +367,7 @@ def _conversation_turn(workspace: Any, request: str, conversation: dict[str, Any
         "council": None,
         "operation": None,
         "auto_executed": False,
+        "verification": verification,
     }
 
 
@@ -471,6 +589,36 @@ def finish_task(workspace: Any, task_id: str, operation: dict[str, Any], plan: d
             })
             workspace.add_memory("task", task_id, explanation, {"operation_id": operation.get("id")})
     final_state = state if state == "PAUSED" else ("REPLANNING" if objective.get("replan") and not objective.get("achieved") else state)
+    verification = None
+    if operation.get("commands"):
+        try:
+            try:
+                from .config import load_settings
+            except ImportError:
+                from config import load_settings  # type: ignore
+            settings = load_settings()
+            settings.update(operation.get("settings_snapshot") or {})
+            if settings.get("intelligence_enabled") is False:
+                verification = None
+            elif _orchestrator_owns_review(store, settings, plan, operation, task):
+                # The local orchestrator reviews this operation; never run a
+                # second sequential model pass against the same evidence.
+                verification = None
+            else:
+                verification = _run_intelligence(
+                    str(plan.get("request") or task.get("request") or ""),
+                    settings=settings,
+                    store=store,
+                    plan=plan,
+                    operation=operation,
+                    conversation_id=task.get("conversation_id"),
+                    operation_id=operation.get("id"),
+                )
+                if verification:
+                    result["verification"] = verification
+                    workspace.update_task(task_id, state=final_state, operation_id=operation.get("id"), result=result)
+        except Exception:
+            verification = None
     workspace.update_task(task_id, state=final_state, operation_id=operation.get("id"), result=result)
     if task.get("conversation_id") and status not in {"started", "running"}:
         extra = " Report generated." if report else ""
@@ -479,6 +627,7 @@ def finish_task(workspace: Any, task_id: str, operation: dict[str, Any], plan: d
             "operation_id": operation.get("id"),
             "report_id": report.get("id") if report else None,
             "status": status,
+            "verification": verification,
         })
     budget = replan_budget(result, depth)
     # The plan that just ran counts as seen, so a follow-up cannot re-propose it.

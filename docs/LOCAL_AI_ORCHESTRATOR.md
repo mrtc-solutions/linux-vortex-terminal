@@ -120,9 +120,12 @@ the same weights with a different digest, so that run tested switching and
 comparison, not independent judgement. It scored 3 of 5 on general questions and
 was correctly not validated.
 
-**None of the eight models has been downloaded, run or benchmarked by the
-project yet,** because the test environment could not reach the Ollama registry.
-Their speed, memory use and ability are unknown until you benchmark them.
+The eight registered models were measured once in GitHub CI on 2026-12-23
+(see [LOCAL_MODEL_EVALUATION.md](LOCAL_MODEL_EVALUATION.md)) with five synthetic
+cases per capability. Those are screening results, not approval, and CI runners
+have different CPU and memory from your computer. **No model is approved for
+routing by default**; no local machine results are claimed here until you
+benchmark and approve a model yourself.
 
 To measure them on your own computer, follow
 [LOCAL_MODEL_EVALUATION.md](LOCAL_MODEL_EVALUATION.md). The desktop application has
