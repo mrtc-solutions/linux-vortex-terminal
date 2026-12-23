@@ -161,8 +161,8 @@ def run_benchmark(store: Any, settings: dict[str, Any], name: str, capabilities:
                 if exc.kind != "timeout":
                     raise
                 # Too slow is an answer about this model, so the case fails.
-                cases.append({"id": case_id, "passed": False, "errors": [exc.detail], "wall_ms": int(float(settings.get("local_ai_timeout_seconds") or 180) * 1000), "reply": ""})
-                walls.append(cases[-1]["wall_ms"])
+                walls.append(int(float(settings.get("local_ai_timeout_seconds") or 180) * 1000))
+                cases.append({"id": case_id, "passed": False, "errors": [exc.detail], "wall_ms": walls[-1], "reply": ""})
                 done += 1
                 continue
             last = reply
