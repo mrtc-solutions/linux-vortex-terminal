@@ -181,10 +181,24 @@ def memory_estimate(details: dict[str, Any], size_bytes: int | None, context: in
 
 
 def record_memory(store: Any, name: str, measured_mb: int, context: int) -> None:
-    details = json.loads(rows(store)[name].get("details_json") or "{}")
-    if measured_mb >= int(details.get("measured_memory_mb") or 0) or context > int(details.get("measured_context") or 0):
-        details.update({"measured_memory_mb": measured_mb, "measured_context": context})
-        _update(store, name, details_json=json.dumps(details))
+    measured_mb = max(0, int(measured_mb))
+    context = max(0, int(context))
+    with store.lock, store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT details_json FROM local_models WHERE name=?", (name,)).fetchone()
+        if not row:
+            return
+        details = json.loads(row[0] or "{}")
+        prev_mb = int(details.get("measured_memory_mb") or 0)
+        prev_ctx = int(details.get("measured_context") or 0)
+        by_ctx = details.get("measured_by_context") if isinstance(details.get("measured_by_context"), dict) else {}
+        ctx_key = str(context)
+        by_ctx[ctx_key] = max(int(by_ctx.get(ctx_key) or 0), measured_mb)
+        details["measured_by_context"] = by_ctx
+        details["measured_memory_mb"] = max(prev_mb, measured_mb)
+        details["measured_context"] = max(prev_ctx, context)
+        db.execute("UPDATE local_models SET details_json=?, updated_at=? WHERE name=?",
+                   (json.dumps(details), now_iso(), name))
 
 
 # ------------------------------------------------------------- live snapshot

@@ -8,18 +8,15 @@ let browserCapability = '';
 let browserSessionPromise = null;
 let capabilityFragmentPresent = false;
 try {
+  // Never persist the sidecar capability in Web Storage (XSS-accessible).
+  try { sessionStorage.removeItem('vortex-capability'); } catch (_) { /* storage may be disabled */ }
   const fragment = new URLSearchParams(location.hash.replace(/^#/, ''));
   capabilityFragmentPresent = fragment.has('vortex-token');
   if (capabilityFragmentPresent) {
     const supplied = String(fragment.get('vortex-token') || '').trim();
     if (supplied && supplied.length <= 256 && !/[\x00-\x1f\x7f]/.test(supplied)) {
       browserCapability = supplied;
-      try { sessionStorage.setItem('vortex-capability', supplied); } catch (_) { /* in-memory exchange still works */ }
-    } else {
-      try { sessionStorage.removeItem('vortex-capability'); } catch (_) { /* storage may be disabled */ }
     }
-  } else {
-    try { browserCapability = sessionStorage.getItem('vortex-capability') || ''; } catch (_) { browserCapability = ''; }
   }
 } catch (_) { browserCapability = ''; }
 if (capabilityFragmentPresent) {
@@ -612,7 +609,7 @@ function bindCapabilityForm() {
     }
     browserCapability = value;
     browserSessionPromise = null;
-    try { sessionStorage.setItem('vortex-capability', value); } catch (_) { /* continue in memory */ }
+    try { sessionStorage.removeItem('vortex-capability'); } catch (_) { /* continue in memory */ }
     try {
       await establishBrowserSession();
       location.reload();

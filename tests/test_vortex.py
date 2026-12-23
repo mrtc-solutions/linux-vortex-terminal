@@ -55,14 +55,34 @@ class VortexCoreTests(unittest.TestCase):
         runtime = Path(self.tmp.name) / "runtime-meta"
         runtime.mkdir()
         path = runtime / "sidecar.json"
-        valid = {"pid": os.getpid(), "host": "127.0.0.1", "port": 4545, "token": "local-token"}
+        token_path = runtime / "sidecar.token"
+        strong_token = "v" * 43
+        valid_inline = {"pid": os.getpid(), "host": "127.0.0.1", "port": 4545, "token": strong_token}
+        valid_split = {"pid": os.getpid(), "host": "127.0.0.1", "port": 4545, "token_file": "sidecar.token", "scheme": "http"}
         with patch.object(cli, "runtime_root", return_value=runtime):
-            path.write_text(json.dumps({**valid, "host": "attacker.example.test"}), encoding="utf-8")
+            path.write_text(json.dumps({**valid_inline, "host": "attacker.example.test"}), encoding="utf-8")
+            os.chmod(path, 0o600)
             self.assertIsNone(cli.runtime_metadata())
-            path.write_text(json.dumps(valid), encoding="utf-8")
+            # World-readable sidecar.json must be rejected.
+            path.write_text(json.dumps(valid_inline), encoding="utf-8")
+            os.chmod(path, 0o644)
+            self.assertIsNone(cli.runtime_metadata())
+            os.chmod(path, 0o600)
             self.assertEqual(cli.runtime_metadata()["port"], 4545)
+            # Split metadata + 0600 sidecar.token works; 0644 token fails closed.
+            token_path.write_text(strong_token + "\n", encoding="utf-8")
+            os.chmod(token_path, 0o644)
+            path.write_text(json.dumps(valid_split), encoding="utf-8")
+            os.chmod(path, 0o600)
+            self.assertIsNone(cli.runtime_metadata())
+            os.chmod(token_path, 0o600)
+            meta = cli.runtime_metadata()
+            self.assertEqual(meta["port"], 4545)
+            self.assertEqual(meta["token"], strong_token)
+            # Symlinked metadata must be rejected.
             victim = Path(self.tmp.name) / "metadata-victim"
-            victim.write_text(json.dumps(valid), encoding="utf-8")
+            victim.write_text(json.dumps(valid_inline), encoding="utf-8")
+            os.chmod(victim, 0o600)
             path.unlink()
             path.symlink_to(victim)
             self.assertIsNone(cli.runtime_metadata())
@@ -676,14 +696,22 @@ class VortexCoreTests(unittest.TestCase):
         self.assertFalse(target_in_engagement("http://lab.example.test/", scope))
 
     def test_non_loopback_bind_requires_strong_capability(self):
-        vtx_backend.validate_bind_security("127.0.0.1", None)
-        vtx_backend.validate_bind_security("localhost", None)
-        vtx_backend.validate_bind_security("::1", None)
-        vtx_backend.validate_bind_security("0.0.0.0", "x" * 32)
+        strong = "x" * 32
+        # Phase 1: mandatory authentication even on loopback binds.
+        for host in ("127.0.0.1", "localhost", "::1"):
+            with self.assertRaises(ValueError):
+                vtx_backend.validate_bind_security(host, None)
+            with self.assertRaises(ValueError):
+                vtx_backend.validate_bind_security(host, "short")
+            vtx_backend.validate_bind_security(host, strong)
+        # Non-loopback plain HTTP is rejected unless terminated TLS is explicit.
         with self.assertRaises(ValueError):
-            vtx_backend.validate_bind_security("0.0.0.0", None)
+            vtx_backend.validate_bind_security("0.0.0.0", strong)
+        vtx_backend.validate_bind_security("0.0.0.0", strong, allow_terminated_tls=True)
         with self.assertRaises(ValueError):
-            vtx_backend.validate_bind_security("192.0.2.10", "short")
+            vtx_backend.validate_bind_security("0.0.0.0", None, allow_terminated_tls=True)
+        with self.assertRaises(ValueError):
+            vtx_backend.validate_bind_security("192.0.2.10", "short", allow_terminated_tls=True)
 
     def test_ipv6_loopback_uses_ipv6_socket_family(self):
         if not socket.has_ipv6:

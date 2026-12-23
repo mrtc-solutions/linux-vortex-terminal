@@ -111,11 +111,27 @@ def metrics(final: dict[str, Any], wall_ms: int, first_token_ms: int | None = No
 
 class OllamaClient:
     def __init__(self, endpoint: str | None = None) -> None:
-        parsed = urllib.parse.urlparse(str(endpoint or DEFAULT_ENDPOINT).strip())
-        host = (parsed.hostname or "").lower()
-        if parsed.scheme != "http" or host not in _LOOPBACK or parsed.username or parsed.path not in {"", "/"}:
+        raw = str(endpoint or DEFAULT_ENDPOINT).strip()
+        if any(ch in raw for ch in ("\r", "\n", "\x00")):
             raise OllamaError("blocked", "The Ollama endpoint must be a loopback http address.")
-        self.host, self.port = host, parsed.port or 11434
+        parsed = urllib.parse.urlparse(raw)
+        host = (parsed.hostname or "").lower()
+        try:
+            port = parsed.port or 11434
+        except ValueError as exc:
+            raise OllamaError("blocked", "The Ollama endpoint has an invalid port.") from exc
+        if (
+            parsed.scheme != "http"
+            or host not in _LOOPBACK
+            or parsed.username
+            or parsed.password
+            or parsed.query
+            or parsed.fragment
+            or parsed.path not in {"", "/"}
+            or not (1 <= port <= 65535)
+        ):
+            raise OllamaError("blocked", "The Ollama endpoint must be a loopback http address.")
+        self.host, self.port = host, port
         self.endpoint = f"http://{'[' + host + ']' if ':' in host else host}:{self.port}"
 
     # ---------------------------------------------------------- transport
@@ -249,15 +265,14 @@ class OllamaClient:
                cancel: threading.Event | None, on_token: Callable[[str], None] | None) -> dict[str, Any]:
         body = {key: value for key, value in body.items() if value is not None}
         body["stream"] = bool(stream)
-        started = time.monotonic()
         with GATE.slot(str(body.get("model")), wait_seconds=timeout, cancel=cancel):
-            # Waiting for another inference is not this model's latency.
+            # Waiting for another inference is not this model's latency or timeout.
             begun = time.monotonic()
             parts: list[str] = []
             size = 0
             first: int | None = None
             final: dict[str, Any] = {}
-            for record in self._records("POST", path, body, deadline=started + timeout, cancel=cancel):
+            for record in self._records("POST", path, body, deadline=begun + timeout, cancel=cancel):
                 message = record.get("message")
                 text = message.get("content") if isinstance(message, dict) else record.get("response")
                 if isinstance(text, str) and text:
@@ -311,9 +326,16 @@ class OllamaClient:
 
     # ----------------------------------------------------------- download
     def pull(self, model: str, *, on_progress: Callable[[dict[str, Any]], None],
-             cancel: threading.Event | None = None, idle_timeout: float = 180.0) -> bool:
+             cancel: threading.Event | None = None, idle_timeout: float = 180.0,
+             max_duration: float = 1800.0, max_records: int = 50000) -> bool:
         success = False
-        for record in self._records("POST", "/api/pull", {"model": model, "stream": True}, idle_timeout=idle_timeout, cancel=cancel):
+        count = 0
+        deadline = time.monotonic() + max(1.0, float(max_duration))
+        for record in self._records("POST", "/api/pull", {"model": model, "stream": True},
+                                    idle_timeout=idle_timeout, deadline=deadline, cancel=cancel):
+            count += 1
+            if count > max_records:
+                raise OllamaError("too_large", "Ollama sent too many pull progress records.")
             on_progress(record)
             success = success or record.get("status") == "success"
         return success

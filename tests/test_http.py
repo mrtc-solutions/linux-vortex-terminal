@@ -41,7 +41,9 @@ class HttpApiTests(unittest.TestCase):
         with handler.browser_sessions_lock:
             handler.browser_sessions.clear()
         self.handler = handler
+        self.test_token = "a" * 64
         self.server = vtx_backend.BoundedThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.server.token = self.test_token
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.base = f"http://127.0.0.1:{self.server.server_port}"
@@ -93,7 +95,10 @@ class HttpApiTests(unittest.TestCase):
 
     def _json(self, method, path, body=None, expected=200, timeout=8):
         data = None if body is None else json.dumps(body).encode()
-        request = urllib.request.Request(self.base + path, data=data, method=method, headers={"Content-Type": "application/json"})
+        headers = {"Content-Type": "application/json"}
+        if self.server.token:
+            headers["X-Vortex-Token"] = self.server.token
+        request = urllib.request.Request(self.base + path, data=data, method=method, headers=headers)
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 payload = json.loads(response.read())
@@ -120,7 +125,7 @@ class HttpApiTests(unittest.TestCase):
                 exc.close()
 
     def _exchange_browser_session(self, token="t" * 64):
-        self.handler.token = token
+        self.server.token = token
         status, headers, body = self._raw(
             "POST", "/api/auth/session", body=b"{}",
             headers={"Content-Type": "application/json", "X-Vortex-Token": token},
@@ -144,17 +149,17 @@ class HttpApiTests(unittest.TestCase):
         self.assertEqual(status, 403)
 
     def test_http_requires_json_media_type_for_mutations(self):
-        status, _headers, body = self._raw("POST", "/api/settings", body=b'{"offline":true}', headers={"Content-Type": "text/plain"})
+        status, _headers, body = self._raw("POST", "/api/settings", body=b'{"offline":true}', headers={"Content-Type": "text/plain", "X-Vortex-Token": self.test_token})
         self.assertEqual(status, 415)
         self.assertEqual(json.loads(body)["error"]["code"], "unsupported_media_type")
 
-        status, headers, _body = self._raw("POST", "/api/settings", body=b"{}", headers={"Content-Type": "application/json", "Origin": self.base})
+        status, headers, _body = self._raw("POST", "/api/settings", body=b"{}", headers={"Content-Type": "application/json", "Origin": self.base, "X-Vortex-Token": self.test_token})
         self.assertEqual(status, 200)
         self.assertEqual(headers.get("Access-Control-Allow-Origin"), self.base)
 
     def test_authenticated_null_origin_is_narrowly_allowed(self):
         token = "t" * 64
-        self.handler.token = token
+        self.server.token = token
         try:
             status, headers, _body = self._raw("GET", "/api/sessions", headers={"Origin": "null", "X-Vortex-Token": token})
             self.assertEqual(status, 200)
@@ -163,10 +168,10 @@ class HttpApiTests(unittest.TestCase):
             self.assertEqual(status, 403)
             self.assertIsNone(headers.get("Access-Control-Allow-Origin"))
         finally:
-            self.handler.token = None
+            self.server.token = self.test_token
 
     def test_capability_protects_api_but_leaves_bootstrap_assets_public(self):
-        self.handler.token = "b" * 64
+        self.server.token = "b" * 64
         for method, route in (("GET", "/"), ("GET", "/index.html"), ("GET", "/assets/app.js"), ("HEAD", "/assets/styles.css")):
             status, _headers, body = self._raw(method, route)
             self.assertEqual(status, 200, f"{method} {route}: {body[:200]!r}")
@@ -178,12 +183,12 @@ class HttpApiTests(unittest.TestCase):
 
     def test_browser_capability_exchange_issues_http_only_fixed_session(self):
         token = "c" * 64
+        self.server.token = None
         wrong_status, wrong_headers, wrong_body = self._raw(
             "POST", "/api/auth/session", body=b"{}",
             headers={"Content-Type": "application/json", "X-Vortex-Token": "x" * 64},
         )
-        # No token is configured yet, so an exchange is always denied rather
-        # than creating a meaningless cookie on an unprotected sidecar.
+        # Missing/unconfigured token must still fail closed.
         self.assertEqual(wrong_status, 401)
         self.assertIsNone(wrong_headers.get("Set-Cookie"))
         self.assertEqual(json.loads(wrong_body)["error"]["code"], "unauthorized")
@@ -219,22 +224,22 @@ class HttpApiTests(unittest.TestCase):
         token = "d" * 64
         cookie, _headers, _payload = self._exchange_browser_session(token)
         session_id = cookie.split("=", 1)[1]
-        with self.handler.browser_sessions_lock:
-            expiry, fingerprint = self.handler.browser_sessions[session_id]
+        with self.server.browser_sessions_lock:
+            expiry, fingerprint = self.server.browser_sessions[session_id]
             self.assertGreater(expiry, time.monotonic())
-            self.handler.browser_sessions[session_id] = (time.monotonic() - 1, fingerprint)
+            self.server.browser_sessions[session_id] = (time.monotonic() - 1, fingerprint)
         status, _headers, _body = self._raw("GET", "/api/health", headers={"Cookie": cookie})
         self.assertEqual(status, 401)
-        with self.handler.browser_sessions_lock:
-            self.assertNotIn(session_id, self.handler.browser_sessions)
+        with self.server.browser_sessions_lock:
+            self.assertNotIn(session_id, self.server.browser_sessions)
 
         cookie, _headers, _payload = self._exchange_browser_session(token)
         session_id = cookie.split("=", 1)[1]
-        self.handler.token = "e" * 64
+        self.server.token = "e" * 64
         status, _headers, _body = self._raw("GET", "/api/health", headers={"Cookie": cookie})
         self.assertEqual(status, 401, "sessions must be bound to the capability that issued them")
-        with self.handler.browser_sessions_lock:
-            self.assertNotIn(session_id, self.handler.browser_sessions)
+        with self.server.browser_sessions_lock:
+            self.assertNotIn(session_id, self.server.browser_sessions)
 
         malformed = (
             "Vortex-Session=",
@@ -254,9 +259,9 @@ class HttpApiTests(unittest.TestCase):
         for _ in range(vtx_backend.BROWSER_SESSION_LIMIT + 8):
             cookie, _headers, _payload = self._exchange_browser_session(token)
             issued.append(cookie)
-        with self.handler.browser_sessions_lock:
-            self.assertEqual(len(self.handler.browser_sessions), vtx_backend.BROWSER_SESSION_LIMIT)
-            retained = set(self.handler.browser_sessions)
+        with self.server.browser_sessions_lock:
+            self.assertEqual(len(self.server.browser_sessions), vtx_backend.BROWSER_SESSION_LIMIT)
+            retained = set(self.server.browser_sessions)
         self.assertNotIn(issued[0].split("=", 1)[1], retained)
         self.assertIn(issued[-1].split("=", 1)[1], retained)
         old_status, _headers, _body = self._raw("GET", "/api/health", headers={"Cookie": issued[0]})
@@ -266,7 +271,7 @@ class HttpApiTests(unittest.TestCase):
 
     def test_browser_sessions_are_thread_safe_and_duplicate_cookies_fail_closed(self):
         token = "7" * 64
-        self.handler.token = token
+        self.server.token = token
 
         def exchange(_index):
             return self._raw(
@@ -279,8 +284,8 @@ class HttpApiTests(unittest.TestCase):
         self.assertTrue(all(status == 200 for status, _headers, _body in issued))
         cookie_values = [headers.get("Set-Cookie", "").split(";", 1)[0].split("=", 1)[1] for _status, headers, _body in issued]
         self.assertEqual(len(cookie_values), len(set(cookie_values)))
-        with self.handler.browser_sessions_lock:
-            retained = tuple(self.handler.browser_sessions)
+        with self.server.browser_sessions_lock:
+            retained = tuple(self.server.browser_sessions)
         self.assertEqual(len(retained), vtx_backend.BROWSER_SESSION_LIMIT)
 
         def authorized(session_id):
@@ -319,7 +324,7 @@ class HttpApiTests(unittest.TestCase):
         def workers():
             return [item for item in threading.enumerate() if "process_request_thread" in item.name]
 
-        request = urllib.request.Request(self.base + "/api/aiops/stream")
+        request = urllib.request.Request(self.base + "/api/aiops/stream", headers={"X-Vortex-Token": self.test_token})
         with urllib.request.urlopen(request, timeout=30) as response:
             self.assertEqual(response.status, 200)
             self.assertEqual(response.headers.get_content_type(), "text/event-stream")
@@ -356,7 +361,7 @@ class HttpApiTests(unittest.TestCase):
         import io
         captured = io.StringIO()
         with contextlib.redirect_stderr(captured):
-            status, headers, _body = self._raw("GET", "/api/dependencies/proposal?id=query-secret-value")
+            status, headers, _body = self._raw("GET", "/api/dependencies/proposal?id=query-secret-value", headers={"X-Vortex-Token": self.test_token})
         self.assertEqual(status, 200)
         self.assertIn("frame-ancestors 'none'", headers.get("Content-Security-Policy", ""))
         self.assertEqual(headers.get("X-Frame-Options"), "DENY")
@@ -370,14 +375,14 @@ class HttpApiTests(unittest.TestCase):
         try:
             self.handler.frame_hosts = ["preview.example", ".e2b.app"]
             self.handler.allow_remote_host = True  # non-loopback bind, like a preview proxy
-            status, headers, _ = self._raw("GET", "/api/health", headers={"Host": "preview.example"})
+            status, headers, _ = self._raw("GET", "/api/health", headers={"Host": "preview.example", "X-Vortex-Token": self.test_token})
             self.assertEqual(status, 200)
             self.assertIn("frame-ancestors 'self' https://preview.example", headers.get("Content-Security-Policy", ""))
             self.assertIsNone(headers.get("X-Frame-Options"), "framed origin relies on CSP frame-ancestors, not X-Frame-Options")
-            status2, headers2, _ = self._raw("GET", "/api/health", headers={"Host": "4173-abc.e2b.app"})
+            status2, headers2, _ = self._raw("GET", "/api/health", headers={"Host": "4173-abc.e2b.app", "X-Vortex-Token": self.test_token})
             self.assertEqual(status2, 200)
             self.assertIn("frame-ancestors 'self' https://4173-abc.e2b.app", headers2.get("Content-Security-Policy", ""))
-            status3, headers3, _ = self._raw("GET", "/api/health", headers={"Host": "evil.example"})
+            status3, headers3, _ = self._raw("GET", "/api/health", headers={"Host": "evil.example", "X-Vortex-Token": self.test_token})
             self.assertEqual(status3, 200)
             self.assertIn("frame-ancestors 'none'", headers3.get("Content-Security-Policy", ""))
             self.assertEqual(headers3.get("X-Frame-Options"), "DENY")
@@ -664,7 +669,7 @@ class HttpApiTests(unittest.TestCase):
 
     def test_http_rejects_non_object_json_and_string_confirm(self):
         data = json.dumps(["whoami"]).encode()
-        request = urllib.request.Request(self.base + "/api/workspace/turn", data=data, method="POST", headers={"Content-Type": "application/json"})
+        request = urllib.request.Request(self.base + "/api/workspace/turn", data=data, method="POST", headers={"Content-Type": "application/json", "X-Vortex-Token": self.test_token})
         try:
             with urllib.request.urlopen(request, timeout=8) as response:
                 status = response.status
@@ -805,7 +810,7 @@ class HttpApiTests(unittest.TestCase):
         })
         self.store.save_session_event(session_id, {"seq": 1, "at": at, "stream": "pty", "data": "first"})
         self.store.save_session_event(session_id, {"seq": 2, "at": at, "stream": "pty", "data": "second"})
-        status, headers, body = self._raw("GET", f"/api/sessions/{session_id}/stream?since=1")
+        status, headers, body = self._raw("GET", f"/api/sessions/{session_id}/stream?since=1", headers={"X-Vortex-Token": self.test_token})
         self.assertEqual(status, 200)
         self.assertEqual(headers.get_content_type(), "text/event-stream")
         event = json.loads(body.decode().split("data: ", 1)[1].split("\n\n", 1)[0])
@@ -868,7 +873,7 @@ class HttpApiTests(unittest.TestCase):
         self.assertTrue(built["apk"]["ok"])
         self.assertEqual(built["apk"]["license"], "MIT")
         self.assertIn("classes.dex", built["apk"]["contents"])
-        request = urllib.request.Request(self.base + "/api/mobile/apk/download")
+        request = urllib.request.Request(self.base + "/api/mobile/apk/download", headers={"X-Vortex-Token": self.test_token})
         with urllib.request.urlopen(request, timeout=20) as response:
             self.assertEqual(response.status, 200)
             body = response.read()
@@ -881,7 +886,7 @@ class HttpApiTests(unittest.TestCase):
     def test_desktop_deb_sync_then_download(self):
         built = self._json("POST", "/api/desktop/deb", {}, expected=201, timeout=30)
         self.assertTrue(built["deb"]["ok"])
-        request = urllib.request.Request(self.base + "/api/desktop/deb/download")
+        request = urllib.request.Request(self.base + "/api/desktop/deb/download", headers={"X-Vortex-Token": self.test_token})
         with urllib.request.urlopen(request, timeout=20) as response:
             body = response.read()
             self.assertEqual(response.status, 200)

@@ -94,6 +94,7 @@ def to_html(operation: dict[str, Any], plan: dict[str, Any] | None = None, task:
     body = "<br>\n".join(html.escape(line) if line else "<br>" for line in lines)
     return (
         "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">"
         "<title>Vortex Terminal report</title>"
         "<style>body{font-family:ui-sans-serif,system-ui,sans-serif;background:#0a0a0c;color:#f0f0f4;padding:32px;line-height:1.5}"
         "pre,code{font-family:ui-monospace,monospace;color:#00d4aa}</style></head><body>"
@@ -106,7 +107,10 @@ def to_json(operation: dict[str, Any], plan: dict[str, Any] | None = None, task:
 
 
 def _pdf_escape(text: str) -> str:
-    return text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    # Restrict PDF literal strings to printable ASCII so control characters
+    # cannot break out of a text string and inject PDF stream operators.
+    clean = "".join(ch if 0x20 <= ord(ch) <= 0x7E else " " for ch in str(text or ""))
+    return clean.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
 
 
 def to_pdf(operation: dict[str, Any], plan: dict[str, Any] | None = None, task: dict[str, Any] | None = None) -> bytes:

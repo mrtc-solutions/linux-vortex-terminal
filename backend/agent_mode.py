@@ -45,12 +45,95 @@ TERMINAL_OP_STATUSES = (
 )
 DEFAULT_MAX_STEPS = 5
 MAX_STEPS_LIMIT = 10
+MAX_TOTAL_PROPOSALS = 15
 RUN_BUDGET_SECONDS = 600
 OP_WAIT_SECONDS = 600
 OP_POLL_SECONDS = 0.25
 THINK_TEXT_LIMIT = 800
 OUTPUT_TAIL_LIMIT = 1500
 TRANSCRIPT_CONTEXT_LIMIT = 1500
+MODEL_PROPOSAL_LIMIT = 400
+
+_SAFE_POLICY_KEYS = (
+    "profile",
+    "auto_low_risk",
+    "offline",
+    "privacy_mode",
+    "host_tool_access",
+    "ai_enabled",
+    "free_only_mode",
+    "model_primary",
+    "model_planner",
+    "model_fast",
+    "model_specialist",
+    "gguf_enabled",
+    "llamafile_model",
+    "llamafile_timeout_seconds",
+    "gguf_timeout_seconds",
+    "model_timeout_seconds",
+    "local_ai_mode",
+    "local_ai_task_mode",
+    "local_ai_interpret",
+    "local_ai_timeout_seconds",
+    "ollama_endpoint",
+)
+
+
+def _prompt_guard():
+    try:
+        from models import prompt_guard
+        return prompt_guard
+    except ImportError:
+        from backend.models import prompt_guard  # type: ignore
+        return prompt_guard
+
+
+def _minimized_settings_snapshot(settings: dict[str, Any] | None) -> dict[str, Any]:
+    src = settings if isinstance(settings, dict) else {}
+    snap = {k: src[k] for k in _SAFE_POLICY_KEYS if k in src}
+    if "ollama_endpoint" in snap:
+        import urllib.parse
+        parsed = urllib.parse.urlparse(str(snap["ollama_endpoint"] or "").strip())
+        host = (parsed.hostname or "").lower()
+        if (
+            parsed.scheme != "http"
+            or host not in {"127.0.0.1", "localhost", "::1"}
+            or parsed.username
+            or parsed.password
+            or parsed.query
+            or parsed.fragment
+            or parsed.path not in {"", "/"}
+        ):
+            snap.pop("ollama_endpoint", None)
+    return snap
+
+
+def _effective_settings(deps: SimpleNamespace, config: dict[str, Any]) -> dict[str, Any]:
+    """Re-read live operator settings and honor stricter live policy changes.
+
+    Global ``offline=True`` always wins immediately. If live ``profile`` or
+    ``host_tool_access`` changed to a stricter value after ``start_run()``,
+    that change takes effect immediately even on paused/resumed runs — while
+    still preserving explicit per-run settings when the on-disk file did not
+    change.
+    """
+    snapshot = dict(config.get("settings") or {})
+    baseline = dict(config.get("live_baseline") or {})
+    try:
+        live = dict(deps.load_settings() or {})
+    except Exception:
+        live = {}
+    merged = {**live, **snapshot}
+    if snapshot.get("offline") is True or live.get("offline") is True:
+        merged["offline"] = True
+    live_profile_changed = "profile" in baseline and live.get("profile") != baseline.get("profile")
+    if snapshot.get("profile") == "safe" or (live_profile_changed and live.get("profile") == "safe"):
+        merged["profile"] = "safe"
+        merged["auto_low_risk"] = False
+    live_host_changed = "host_tool_access" in baseline and live.get("host_tool_access") != baseline.get("host_tool_access")
+    if snapshot.get("host_tool_access") is False or (live_host_changed and live.get("host_tool_access") is False):
+        merged["host_tool_access"] = False
+    return merged
 
 _DEPS: SimpleNamespace | None = None
 _DEPS_LOCK = threading.Lock()
@@ -439,6 +522,7 @@ def _drive(store: Any, workspace: Any, executor: Any, run_id: str) -> None:
             if run["status"] == "finished":
                 return
             config = run.get("config") or {}
+            settings = _effective_settings(deps, config)
             step_index = int(config.get("step_index") or 0)
             max_steps = int(config.get("max_steps") or DEFAULT_MAX_STEPS)
 
@@ -490,6 +574,15 @@ def _drive(store: Any, workspace: Any, executor: Any, run_id: str) -> None:
                     record_event(store, run_id, "error", {"message": "The approved step is no longer executable; the run stops."})
                     _finish(store, run, "error", "Approved step expired before execution.")
                     return
+                approved_digest = config.get("approved_plan_digest")
+                if not isinstance(approved_digest, str) or not approved_digest or not secrets.compare_digest(str(plan.get("digest") or ""), approved_digest):
+                    record_event(store, run_id, "step_refused", {"plan_id": plan["id"], "message": "Plan digest missing or changed after operator approval; refusing execution."})
+                    try:
+                        store.append_audit("agent_run_digest_mismatch", {"run_id": run_id, "plan_id": plan["id"]})
+                    except Exception:
+                        pass
+                    _finish(store, run, "error", "Approved plan digest missing or changed before execution.")
+                    return
                 record_event(store, run_id, "resumed", {"plan_id": plan["id"]})
                 try:
                     operation = executor.start(plan, True, plan["approval_token"], False,
@@ -499,6 +592,7 @@ def _drive(store: Any, workspace: Any, executor: Any, run_id: str) -> None:
                     _finish(store, run, "error", f"The approved step was refused at execution: {str(exc)[:200]}")
                     return
                 config["pending_plan_id"] = None
+                config["approved_plan_digest"] = None
                 config["pending_operation_id"] = operation["id"]
                 run["config"] = config
                 _save_run(store, run)
@@ -547,14 +641,41 @@ def _drive(store: Any, workspace: Any, executor: Any, run_id: str) -> None:
                     return
                 record_event(store, run_id, "note", {"message": "The model claims the goal is met, but observed evidence does not verify it. Gathering one more evidence step."})
 
+            total_proposals = int(config.get("total_proposals") or 0) + 1
+            if total_proposals > MAX_TOTAL_PROPOSALS:
+                _finish(store, run, "exhausted", f"Total proposal limit ({MAX_TOTAL_PROPOSALS}) reached without completing the goal.")
+                return
+            config["total_proposals"] = total_proposals
+            run["config"] = config
+            _save_run(store, run)
+
             if step_index == 0:
-                request_text = goal
+                request_text = _prompt_guard().strip_unsafe_chars(goal, multiline=False)
             else:
                 candidates = [item for item in thought.get("next_steps") or [] if item]
                 if not candidates:
                     _finish(store, run, "unresolved", "The model proposed no next step. Partial evidence stays in the transcript.")
                     return
-                request_text = candidates[0]
+                cleaned_proposal, prop_flags = _prompt_guard().sanitize_model_proposal(candidates[0], max_chars=MODEL_PROPOSAL_LIMIT)
+                if cleaned_proposal is None:
+                    idle = int(config.get("idle_rounds") or 0) + 1
+                    config["idle_rounds"] = idle
+                    run["config"] = config
+                    _save_run(store, run)
+                    record_event(store, run_id, "prompt_injection_blocked", {
+                        "step": step_index + 1,
+                        "flags": prop_flags,
+                        "message": "Model-proposed next step was blocked by containment screening before planning.",
+                    })
+                    try:
+                        store.append_audit("agent_proposal_blocked", {"run_id": run_id, "flags": prop_flags})
+                    except Exception:
+                        pass
+                    if idle >= 3:
+                        _finish(store, run, "unresolved", "Three consecutive proposals were rejected or unplannable. Partial evidence stays in the transcript.")
+                        return
+                    continue
+                request_text = cleaned_proposal
 
             try:
                 # Agent Mode steps are always action-planning turns: the
@@ -706,7 +827,7 @@ def start_run(store: Any, workspace: Any, executor: Any, goal: str, *, max_steps
               conversation_id: str | None = None, settings: dict[str, Any] | None = None) -> dict[str, Any]:
     ensure_schema(store)
     reconcile(store)
-    goal = (goal or "").strip()
+    goal = _prompt_guard().strip_unsafe_chars(goal, multiline=False)
     if not goal:
         raise ValueError("goal is required")
     if len(goal) > 2000:
@@ -721,7 +842,11 @@ def start_run(store: Any, workspace: Any, executor: Any, goal: str, *, max_steps
             if thread is not None and thread.is_alive():
                 raise RuntimeError(f"Agent run {run_id} is already active. Stop it before starting another.")
     deps = _deps()
-    settings = dict(settings or deps.load_settings())
+    try:
+        live_now = dict(deps.load_settings() or {})
+    except Exception:
+        live_now = {}
+    settings = dict(settings or live_now)
     preflight = model_preflight(settings)
     if not preflight.get("ok") and getattr(deps, "orchestrated", False) and deps.has_approved(store) and settings.get("ai_enabled") is not False:
         # A model approved in the orchestrator can think for this run. If
@@ -735,7 +860,9 @@ def start_run(store: Any, workspace: Any, executor: Any, goal: str, *, max_steps
     created = _now_iso()
     config = {"max_steps": max_steps, "cwd": cwd, "engagement_id": engagement_id,
               "conversation_id": conversation_id, "step_index": 0, "seen_digests": [],
-              "pending_plan_id": None, "pending_operation_id": None, "settings": settings}
+              "total_proposals": 0, "pending_plan_id": None, "approved_plan_digest": None,
+              "pending_operation_id": None, "settings": _minimized_settings_snapshot(settings),
+              "live_baseline": _minimized_settings_snapshot(live_now)}
     status = "running" if preflight.get("ok") else "finished"
     summary: dict[str, Any] = {}
     if not preflight.get("ok"):
@@ -787,12 +914,13 @@ def approve_run(store: Any, workspace: Any, executor: Any, run_id: str, plan_id:
         plan = store.get_plan(pending_plan)
         if not plan or plan.get("status") != "planned":
             raise RuntimeError("the waiting plan is no longer executable")
+        config["approved_plan_digest"] = str(plan.get("digest") or "")
         run["status"] = "running"
         run["config"] = config
         _save_run(store, run)
-        record_event(store, run_id, "approved", {"plan_id": plan["id"], "approval_phrase": plan.get("approval_phrase")})
+        record_event(store, run_id, "approved", {"plan_id": plan["id"], "digest": plan.get("digest"), "approval_phrase": plan.get("approval_phrase")})
         try:
-            store.append_audit("agent_run_approved", {"run_id": run_id, "plan_id": plan["id"]})
+            store.append_audit("agent_run_approved", {"run_id": run_id, "plan_id": plan["id"], "digest": plan.get("digest")})
         except Exception:
             pass
     elif pending_op:

@@ -119,10 +119,11 @@
       boxes.push(commandBox(
         'Step 2 — install the Ollama loopback runtime (secondary layer)',
         [
-          'curl -fsSL https://ollama.com/install.sh | sh',
-          'ollama serve   # or use the in-app installer: Agents → Local model runtime → INSTALL OLLAMA'
+          '# Use the verified in-app installer: Models → Local model runtime → INSTALL OLLAMA',
+          '# Manual download (no pipe-to-shell): https://ollama.com/download',
+          'ollama serve'
         ],
-        'The in-app installer verifies the release size and published SHA-256; the terminal route is the upstream script.'
+        'The in-app installer verifies the release size and published SHA-256; unreviewed pipe-to-shell scripts are intentionally omitted.'
       ));
     } else if (String(ollamaDetail.state || '').toLowerCase() === 'installed' || (ollamaDetail.installed && !/running|healthy/.test(String(ollamaDetail.state || '').toLowerCase()))) {
       boxes.push(commandBox(

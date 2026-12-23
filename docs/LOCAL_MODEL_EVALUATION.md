@@ -1,8 +1,9 @@
 # Evaluate real local models
 
-Run this on the Linux computer that will use the models. The project has not
-run any of the eight models, so there are no expected results to compare with.
-The commands below have only been tested against a scripted Ollama server.
+Run this on the Linux computer that will use the models. Initial CI screening
+results for all eight registered models (commit `8af3701`, Ollama 0.40.25) are
+recorded at the end of this document, but CI runners differ in CPU and RAM from
+your machine and never approve a model. Always measure locally before approving.
 
 Work on **one model at a time**: finish step 3 for one before you start the next.
 

@@ -51,3 +51,32 @@ credential store. Do not start VORTEX itself with `sudo`.
 
 Non-loopback sidecar binds require a capability token of at least 32
 characters. `make preview` and `npm run preview` bind `127.0.0.1` only.
+
+## Execution isolation, prompt defense, and known limits
+
+- **Typed host adapters:** Generic `linux.host.tool` execution is deprecated and
+  hard-blocked. Host integrations route through typed flag-schema adapters in
+  `backend/tools/host_adapters.py`.
+- **Network isolation:** Scoped HTTP/HTTPS adapters run under Profile C
+  (`unshare --user --map-root-user --net`, `setpriv` full capability drop, and
+  a `0600` Unix-socket `ScopedEgressProxy` with IP-pinned TCP and CIDR/SSRF
+  exclusions) and fail closed if the relay cannot start. Protocols that ignore
+  `HTTP_PROXY` (e.g. `ping`, `dig`, `nmap`, `ssh`) remain honestly reported as
+  Profile B `RESTRICTED_HOST_EXECUTION`.
+- **Model & Agent containment:** All local/cloud advisory prompts pass through
+  `backend/providers/keys.py:redact_secrets()`. Provider calls enforce HTTPS
+  (or loopback HTTP) without credentials or redirects. Model outputs and
+  evidence are screened by `backend/models/prompt_guard.py`, and approved Agent
+  Mode steps verify `plan_digest` in constant time before execution.
+- **Desktop IPC:** Electron restricts IPC (`vortex-request` and window
+  controls) to the trusted `mainFrame` on the sidecar origin, strips loader/Python
+  override env vars before spawning the sidecar, and blocks off-origin renderer
+  requests via `webRequest.onBeforeRequest`.
+- **Known limits:** `secrets.json` is stored as owner-only (`0o600`) plaintext
+  on disk (OS keyring integration is future work), and the hash-chained SQLite
+  audit log does not yet have an external tail-truncation anchor. On hosts with
+  Ubuntu 24.04's default `kernel.apparmor_restrict_unprivileged_userns=1`,
+  Profile A/C namespace isolation fails closed (`BLOCKED_ISOLATION_UNAVAILABLE`)
+  rather than silently downgrading; install a narrow AppArmor `userns` profile
+  for `unshare`/`bwrap` (or configure the sysctl in dedicated test/CI hosts) to
+  enable kernel-isolated execution.

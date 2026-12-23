@@ -325,7 +325,9 @@ class AgentModeHttpTests(unittest.TestCase):
         with handler.browser_sessions_lock:
             handler.browser_sessions.clear()
         self.handler = handler
+        self.test_token = "a" * 64
         self.server = vtx_backend.BoundedThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.server.token = self.test_token
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.base = f"http://127.0.0.1:{self.server.server_port}"
@@ -355,7 +357,7 @@ class AgentModeHttpTests(unittest.TestCase):
     def _post(self, path, body):
         request = urllib.request.Request(
             self.base + path, data=json.dumps(body).encode(),
-            headers={"Content-Type": "application/json"}, method="POST")
+            headers={"Content-Type": "application/json", "X-Vortex-Token": self.test_token}, method="POST")
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
                 return response.status, json.loads(response.read().decode())
@@ -366,8 +368,9 @@ class AgentModeHttpTests(unittest.TestCase):
                 return exc.code, {}
 
     def _get(self, path):
+        request = urllib.request.Request(self.base + path, headers={"X-Vortex-Token": self.test_token})
         try:
-            with urllib.request.urlopen(self.base + path, timeout=30) as response:
+            with urllib.request.urlopen(request, timeout=30) as response:
                 return response.status, json.loads(response.read().decode())
         except urllib.error.HTTPError as exc:
             try:
@@ -417,7 +420,7 @@ class AgentModeHttpTests(unittest.TestCase):
         self.assertEqual(code, 202, started)
         run_id = started["run"]["id"]
         self._runs.append(run_id)
-        request = urllib.request.Request(self.base + f"/api/agent/runs/{run_id}/stream?since=0")
+        request = urllib.request.Request(self.base + f"/api/agent/runs/{run_id}/stream?since=0", headers={"X-Vortex-Token": self.test_token})
         with urllib.request.urlopen(request, timeout=30) as response:
             self.assertEqual(response.status, 200)
             self.assertIn("text/event-stream", response.headers.get("Content-Type", ""))

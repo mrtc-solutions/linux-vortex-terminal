@@ -127,7 +127,7 @@ function harness({ hash = '', stored = {}, storageDisabled = false, fetchImpl })
     }
   });
   assert.deepStrictEqual(valid.historyCalls.map(call => call.url), ['/mobile/workbench?mode=remote'], 'capability fragment is removed before API startup');
-  assert.strictEqual(valid.storage.get('vortex-capability'), capability, 'capability is retained only until exchange');
+  assert.ok(!valid.storage.has('vortex-capability'), 'capability is never persisted in Web Storage');
   assert.deepStrictEqual(await valid.auth.api('/api/health'), { ok: true });
   assert.strictEqual(calls.length, 2, 'one exchange precedes one application request');
   assert.strictEqual(calls[0].url, '/api/auth/session');

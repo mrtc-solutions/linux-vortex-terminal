@@ -18,7 +18,7 @@ from contextlib import redirect_stdout
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-from backend.vortex_backend import ExecutionManager, SessionManager, Store, VortexHandler, build_plan, now_iso
+from backend.vortex_backend import BoundedThreadingHTTPServer, ExecutionManager, SessionManager, Store, VortexHandler, build_plan, now_iso
 from backend.workspace import Workspace
 from backend.palette import expand, run_palette, _available_commands
 from backend import dashboard
@@ -322,7 +322,9 @@ class HttpApiTests(unittest.TestCase):
         handler.frontend = Path(__file__).resolve().parent.parent / "frontend"
         handler.token = None
         self.handler = handler
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.test_token = "a" * 64
+        self.server = BoundedThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.server.token = self.test_token
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.base = f"http://127.0.0.1:{self.server.server_port}"
@@ -340,7 +342,7 @@ class HttpApiTests(unittest.TestCase):
 
     def _json(self, method, path, body=None, expected=200, timeout=8):
         data = None if body is None else json.dumps(body).encode()
-        request = urllib.request.Request(self.base + path, data=data, method=method, headers={"Content-Type": "application/json"})
+        request = urllib.request.Request(self.base + path, data=data, method=method, headers={"Content-Type": "application/json", "X-Vortex-Token": self.test_token})
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 payload = json.loads(response.read())

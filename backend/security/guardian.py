@@ -40,6 +40,12 @@ LOW_ADAPTERS = {
     "linux.containers.diagnose",
     "linux.ssh.config",
     "linux.host.help",
+    "linux.hardening.lynis",
+    "linux.hardening.chkrootkit",
+    "analysis.searchsploit.query",
+    "forensics.exiftool.inspect",
+    "forensics.strings.inspect",
+    "forensics.objdump.inspect",
 }
 MEDIUM_ADAPTERS = {
     "linux.packages.apt",
@@ -53,6 +59,14 @@ HIGH_ADAPTERS = {
     "security.amass.passive",
     "security.ffuf.discovery",
     "security.gobuster.discovery",
+    "security.wpscan.audit",
+    "security.whatweb.fingerprint",
+    "security.wafw00f.detect",
+    "security.httpx.probe",
+    "security.subfinder.passive",
+    "security.dnsrecon.enum",
+    "security.ssh_audit.check",
+    "linux.host.tool",
     "linux.network.ping",
     "linux.network.dns",
     "linux.network.whois",
@@ -180,7 +194,7 @@ def requires_engagement(plan: dict[str, Any]) -> bool:
             return True
         if adapter in HIGH_ADAPTERS:
             return True
-        if str(spec.get("network_class") or "") == "outbound-read":
+        if str(spec.get("network_class") or "unknown") not in LOW_NETWORK:
             return True
     return False
 
@@ -241,6 +255,9 @@ def evaluate(plan: dict[str, Any], policy: dict[str, Any] | None = None, engagem
     if looks_destructive(display):
         blocked = True
         reasons.append("Guardian blocked a potentially destructive command class.")
+    if any(str(spec.get("adapter_id") or "") == "linux.host.tool" for spec in commands):
+        blocked = True
+        reasons.append("Generic unvalidated host-tool execution (linux.host.tool) is disabled; use a dedicated typed adapter or PTY.")
     if policy.get("offline") is True and any(spec.get("network_class") not in LOW_NETWORK for spec in commands):
         blocked = True
         reasons.append("Offline policy blocks network-effecting commands.")
@@ -285,6 +302,19 @@ def evaluate(plan: dict[str, Any], policy: dict[str, Any] | None = None, engagem
     if not commands:
         reasons.append("No command was proposed; Guardian has nothing to authorize.")
     decision = "blocked" if blocked else ("auto" if commands and not requires_approval else ("approve" if commands else "observe"))
+    isolation_profiles: list[str] = []
+    try:
+        try:
+            from ..sandbox import IsolationManager as _IsolationManager
+        except ImportError:
+            try:
+                from sandbox import IsolationManager as _IsolationManager  # type: ignore
+            except ImportError:
+                from backend.sandbox import IsolationManager as _IsolationManager  # type: ignore
+        _iso = _IsolationManager()
+        isolation_profiles = [_iso.select_profile(spec) for spec in commands]
+    except Exception:
+        isolation_profiles = []
     return {
         "authority": "vortex-guardian",
         "independent_of_model": True,
@@ -295,4 +325,5 @@ def evaluate(plan: dict[str, Any], policy: dict[str, Any] | None = None, engagem
         "reasons": reasons,
         "policy_profile": policy.get("profile", "safe"),
         "command_count": len(commands),
+        "isolation_profiles": isolation_profiles,
     }

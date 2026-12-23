@@ -71,15 +71,27 @@ def prepare(store: Any, client: OllamaClient, settings: dict[str, Any], model: d
     free = available_mb()
     reserve = int(settings.get("local_ai_memory_reserve_mb") or 1024)
     record = {**memory, "available_before_mb": free, "reserve_mb": reserve, "already_loaded": loaded, "unloaded": released}
-    if not loaded and free is not None and memory["required_mb"] and free - memory["required_mb"] < reserve:
-        # Give the kernel a moment to return pages from a model just unloaded.
-        for _ in range(10 if released else 0):
-            time.sleep(0.2)
-            free = available_mb()
-            if free is not None and free - memory["required_mb"] >= reserve:
-                record["available_before_mb"] = free
-                return record
-        raise OllamaError("memory", f"{model['name']} needs about {memory['required_mb']} MB, but {free} MB is available and {reserve} MB must stay free. The model was not loaded.")
+    if not loaded and free is not None:
+        required = memory["required_mb"]
+        if required is None:
+            minimum_free = reserve + registry.RUNTIME_OVERHEAD_MB
+            if free < minimum_free:
+                for _ in range(10 if released else 0):
+                    time.sleep(0.2)
+                    free = available_mb()
+                    if free is not None and free >= minimum_free:
+                        record["available_before_mb"] = free
+                        return record
+                raise OllamaError("memory", f"{model['name']} memory size is unknown, and only {free} MB is available (need at least {minimum_free} MB including the {reserve} MB reserve). The model was not loaded.")
+        elif free - required < reserve:
+            # Give the kernel a moment to return pages from a model just unloaded.
+            for _ in range(10 if released else 0):
+                time.sleep(0.2)
+                free = available_mb()
+                if free is not None and free - required >= reserve:
+                    record["available_before_mb"] = free
+                    return record
+            raise OllamaError("memory", f"{model['name']} needs about {required} MB, but {free} MB is available and {reserve} MB must stay free. The model was not loaded.")
     return record
 
 

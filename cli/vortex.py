@@ -195,24 +195,66 @@ def shell_command(shell, action, yes, as_json):
     return 0
 
 
+def _read_owner_token_file(path):
+    """Read a sidecar.token file safely: no symlinks, owner-only 0600, bounded."""
+    flags = os.O_RDONLY | getattr(os, 'O_CLOEXEC', 0) | getattr(os, 'O_NOFOLLOW', 0)
+    fd = os.open(path, flags)
+    try:
+        details = os.fstat(fd)
+        if not stat.S_ISREG(details.st_mode):
+            return None
+        if details.st_uid != os.geteuid():
+            return None
+        if stat.S_IMODE(details.st_mode) & 0o077:
+            return None
+        if details.st_size <= 0 or details.st_size > 1024:
+            return None
+        raw = os.read(fd, 1025)
+    finally:
+        os.close(fd)
+    if len(raw) > 1024:
+        return None
+    token = raw.decode('utf-8').strip('\r\n')
+    if len(token) < 32 or len(token) > 256 or any(ord(char) <= 0x20 or ord(char) == 0x7f for char in token):
+        return None
+    return token
+
+
 def runtime_metadata():
     path = runtime_root() / 'sidecar.json'
     try:
+        details = path.lstat()
+        if not stat.S_ISREG(details.st_mode) or details.st_uid != os.geteuid():
+            return None
+        if stat.S_IMODE(details.st_mode) & 0o077:
+            return None
         data = json.loads(read_owner_text(path, max_bytes=16 * 1024))
         if not isinstance(data, dict):
             return None
         pid = data.get('pid')
         port = data.get('port')
         host = data.get('host')
-        token = data.get('token')
+        scheme = data.get('scheme', 'http')
         if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1:
             return None
         if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
             return None
         if host not in {'127.0.0.1', 'localhost', '::1'}:
             return None
-        if token is not None and (not isinstance(token, str) or len(token) > 256 or any(ord(char) < 0x20 or ord(char) == 0x7f for char in token)):
+        if scheme not in {'http', 'https'}:
             return None
+        token = data.get('token')
+        token_file = data.get('token_file')
+        if token is None and isinstance(token_file, str):
+            if os.path.basename(token_file) != token_file or token_file in {'', '.', '..'}:
+                return None
+            token = _read_owner_token_file(path.parent / token_file)
+            if token is None:
+                return None
+        if not isinstance(token, str) or len(token) < 32 or len(token) > 256 or any(ord(char) <= 0x20 or ord(char) == 0x7f for char in token):
+            return None
+        data['token'] = token
+        data['scheme'] = scheme
         if pid != os.getpid():
             try: os.kill(pid, 0)
             except OSError: return None
@@ -228,10 +270,19 @@ def remote_request(metadata, route, body=None):
     port = metadata.get('port')
     if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
         raise ValueError('sidecar port is invalid')
+    scheme = metadata.get('scheme', 'http')
+    if scheme not in {'http', 'https'}:
+        raise ValueError('sidecar scheme must be http or https')
+    token = metadata.get('token')
+    if not isinstance(token, str) or len(token) < 32 or len(token) > 256 or any(ord(char) <= 0x20 or ord(char) == 0x7f for char in token):
+        raise ValueError('sidecar capability token is required')
     network_host = f'[{host}]' if ':' in host else host
-    url = f"http://{network_host}:{port}{route}"
-    request = urllib.request.Request(url, data=json.dumps(body).encode() if body is not None else None, headers={'Content-Type':'application/json', **({'X-Vortex-Token': metadata['token']} if metadata.get('token') else {})})
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    url = f"{scheme}://{network_host}:{port}{route}"
+    request = urllib.request.Request(url, data=json.dumps(body).encode() if body is not None else None, headers={'Content-Type':'application/json', 'X-Vortex-Token': token})
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            raise RuntimeError(f'refusing sidecar HTTP redirect ({code})')
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     with opener.open(request, timeout=10) as response:
         announced = response.headers.get('Content-Length')
         if announced:
@@ -394,7 +445,15 @@ def main(argv=None):
     sub.add_parser('plugins')
     sub.add_parser('deps')
     sub.add_parser('benchmark')
-    sv = sub.add_parser('serve'); sv.add_argument('--bind-host', dest='bind_host', default=os.environ.get('VORTEX_HOST', '127.0.0.1')); sv.add_argument('--bind-port', dest='bind_port', type=int, default=int(os.environ.get('VORTEX_PORT', '8765'))); sv.add_argument('--token', default=os.environ.get('VORTEX_SIDECAR_TOKEN'))
+    sv = sub.add_parser('serve')
+    sv.add_argument('--bind-host', dest='bind_host', default=os.environ.get('VORTEX_HOST', '127.0.0.1'))
+    sv.add_argument('--bind-port', dest='bind_port', type=int, default=int(os.environ.get('VORTEX_PORT', '8765')))
+    sv.add_argument('--token', default=None)
+    sv.add_argument('--token-stdin', action='store_true')
+    sv.add_argument('--tls-cert', default=None)
+    sv.add_argument('--tls-key', default=None)
+    sv.add_argument('--allow-terminated-tls', action='store_true')
+    sv.add_argument('--print-token', action='store_true')
     pal = sub.add_parser('palette'); pal.add_argument('request', nargs='+')
     se = sub.add_parser('search'); se.add_argument('term', nargs='+')
     sub.add_parser('dashboard')
@@ -484,8 +543,26 @@ def main(argv=None):
             from backend.dependencies import inventory
             emit({'dependencies': inventory()}, args.as_json); return 0
         if args.subcommand == 'serve':
-            from backend.vortex_backend import serve
-            serve(getattr(args, 'bind_host', '127.0.0.1'), int(getattr(args, 'bind_port', 8765)), getattr(args, 'token', None))
+            from backend.vortex_backend import read_sidecar_token_from_stdin, serve
+            raw_token = getattr(args, 'token', None)
+            use_stdin = bool(getattr(args, 'token_stdin', False))
+            if raw_token is not None and use_stdin:
+                raise ValueError('use either --token or --token-stdin, not both')
+            if use_stdin:
+                chosen_token = read_sidecar_token_from_stdin()
+            elif raw_token is not None:
+                chosen_token = raw_token
+            else:
+                chosen_token = os.environ.get('VORTEX_SIDECAR_TOKEN')
+            serve(
+                getattr(args, 'bind_host', '127.0.0.1'),
+                int(getattr(args, 'bind_port', 8765)),
+                chosen_token,
+                tls_cert=getattr(args, 'tls_cert', None),
+                tls_key=getattr(args, 'tls_key', None),
+                allow_terminated_tls=bool(getattr(args, 'allow_terminated_tls', False)),
+                print_token=bool(getattr(args, 'print_token', False)),
+            )
             return 0
         if args.subcommand == 'install':
             result = install_user(getattr(args, 'prefix', None))
@@ -726,8 +803,9 @@ def main(argv=None):
             direct = args.direct_mode or args.direct
             if direct and direct[0] == '--': direct = direct[1:]
             if not direct: raise ValueError('direct command is empty')
-            cwd=validate_cwd(args.cwd); spec=command_spec(direct[0],direct,cwd,risk='high',network='unknown',reject_shell_syntax=False,explanation='Explicit operator-direct command; not AI-validated.')
-            plan={'schema_version':1,'id':__import__('secrets').token_hex(32),'created_at':now_iso(),'expires_at':now_iso(),'request':'operator direct command','cwd':str(cwd),'status':'planned','kind':'operator_direct','risk':'high','authorization':'operator_direct','commands':[spec],'notes':['Direct operator command. Shell interpolation is disabled and source attribution is operator_direct.'],'missing_tools':[],'scope':{'cwd':str(cwd)},'workers':[],'approval_required':True,'approval_phrase':'APPROVE '+spec['display'],'source':'operator_direct','policy_version':'safe-v1','knowledge_version':'builtin-v1','approval_token':__import__('secrets').token_urlsafe(32)}
+            cwd=validate_cwd(args.cwd); spec=command_spec(direct[0],direct,cwd,risk='high',network='unknown',reject_shell_syntax=True,explanation='Explicit operator-direct command; not AI-validated.')
+            plan_scope={'cwd':str(cwd), **({'engagement_id':args.engagement_id} if args.engagement_id else {})}
+            plan={'schema_version':1,'id':__import__('secrets').token_hex(32),'created_at':now_iso(),'expires_at':now_iso(),'request':'operator direct command','cwd':str(cwd),'status':'planned','kind':'operator_direct','risk':'high','authorization':'operator_direct','commands':[spec],'notes':['Direct operator command. Shell interpolation is disabled and source attribution is operator_direct.'],'missing_tools':[],**({'engagement_id':args.engagement_id} if args.engagement_id else {}),'scope':plan_scope,'workers':[],'approval_required':True,'approval_phrase':'APPROVE '+spec['display'],'source':'operator_direct','policy_version':'safe-v1','knowledge_version':'builtin-v1','approval_token':__import__('secrets').token_urlsafe(32)}
             plan['expires_at']=__import__('datetime').datetime.fromtimestamp(time.time()+900,__import__('datetime').timezone.utc).isoformat(); plan['digest']=plan_digest(plan); store.save_plan(plan)
         elif args.subcommand in ('ask','plan'):
             plan=build_plan(store,args.request,args.cwd, args.engagement_id, offline=args.offline)

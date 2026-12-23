@@ -80,6 +80,7 @@ _MAX_RUNTIME_ARCHIVE_BYTES = 4 * 1024 ** 3
 _MAX_RUNTIME_EXTRACT_BYTES = 8 * 1024 ** 3
 _MAX_RUNTIME_MEMBERS = 8192
 _MAX_JOBS = 64
+_MAX_QUEUED_DOWNLOADS = 8
 _ACTIVE_JOB_STATES = {"preparing", "downloading", "verifying", "cancelling"}
 
 _LOCK = threading.RLock()
@@ -606,7 +607,7 @@ def _extract_runtime_archive(archive: Path, asset_name: str, root: Path, job: di
             if source is None:
                 raise RuntimeError("The Ollama archive contained an unreadable runtime file.")
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-            mode = (stat.S_IMODE(member.mode) & 0o755) or 0o600
+            mode = (stat.S_IMODE(member.mode) & 0o700) or 0o600
             fd = os.open(target, flags, mode)
             remaining = int(member.size)
             try:
@@ -1429,6 +1430,8 @@ def pull_model(name: str, role: str | None = None, *, queue: bool = False) -> di
         full = sum(1 for item in _JOBS.values() if item.get("status") in _ACTIVE_JOB_STATES) >= _max_active_downloads()
         if full and not queue:
             raise PolicyError("A model download is already active; wait for it to finish, cancel it, or queue this one.")
+        if full and sum(1 for item in _JOBS.values() if item.get("status") == "queued") >= _MAX_QUEUED_DOWNLOADS:
+            raise PolicyError(f"Too many model downloads are already queued (limit {_MAX_QUEUED_DOWNLOADS}); wait for one to finish or cancel one.")
         _prune_jobs_locked()
         if len(_JOBS) >= _MAX_JOBS and name not in _JOBS:
             raise PolicyError("The model download history is full; retry after active jobs finish.")

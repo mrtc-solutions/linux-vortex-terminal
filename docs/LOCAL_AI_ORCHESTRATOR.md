@@ -120,12 +120,14 @@ the same weights with a different digest, so that run tested switching and
 comparison, not independent judgement. It scored 3 of 5 on general questions and
 was correctly not validated.
 
-The eight registered models were measured once in GitHub CI on 2026-12-23
-(see [LOCAL_MODEL_EVALUATION.md](LOCAL_MODEL_EVALUATION.md)) with five synthetic
-cases per capability. Those are screening results, not approval, and CI runners
-have different CPU and memory from your computer. **No model is approved for
-routing by default**; no local machine results are claimed here until you
-benchmark and approve a model yourself.
+Recorded on 2026-12-23: all eight registered models were measured once in
+GitHub CI (commit `8af3701`, Ollama 0.40.25, context 2048; see
+[LOCAL_MODEL_EVALUATION.md](LOCAL_MODEL_EVALUATION.md)) with five synthetic
+cases per capability. None passed `security_analysis` or `ids_risk`, and only
+`slips-immune-risk` reached 4/5 on `security_coding`. Those are screening
+results, not approval, and CI runners have different CPU and memory from your
+computer. **No model is approved for routing by default**; benchmark locally
+and approve a model yourself before relying on it.
 
 To measure them on your own computer, follow
 [LOCAL_MODEL_EVALUATION.md](LOCAL_MODEL_EVALUATION.md). The desktop application has

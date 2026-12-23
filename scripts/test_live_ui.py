@@ -62,11 +62,16 @@ def main():
         backend = dev = None
         try:
             with open(Path(tmp) / 'backend.log', 'w') as log, open(Path(tmp) / 'vite.log', 'w') as vite_log:
-                backend = subprocess.Popen([sys.executable, str(app_root / 'backend/vortex_backend.py'), '--host', '0.0.0.0', '--port', '0'],
+                backend = subprocess.Popen([sys.executable, str(app_root / 'backend/vortex_backend.py'), '--host', '127.0.0.1', '--port', '0'],
                                            cwd=app_root, env=env, stdout=subprocess.PIPE, stderr=log, text=True, start_new_session=True)
                 if not select.select([backend.stdout], [], [], 20)[0]:
-                    raise RuntimeError('Sidecar did not report readiness')
-                info = json.loads(backend.stdout.readline())
+                    detail = (Path(tmp) / 'backend.log').read_text(encoding='utf-8', errors='replace')[-2000:]
+                    raise RuntimeError(f'Sidecar did not report readiness: {detail}')
+                line = backend.stdout.readline()
+                if not line:
+                    detail = (Path(tmp) / 'backend.log').read_text(encoding='utf-8', errors='replace')[-2000:]
+                    raise RuntimeError(f'Sidecar exited before reporting readiness: {detail}')
+                info = json.loads(line)
                 url = 'http://127.0.0.1:' + str(info['port'])
                 if args.dev:
                     # Vite uses the explicit sidecar target only in this isolated runner.

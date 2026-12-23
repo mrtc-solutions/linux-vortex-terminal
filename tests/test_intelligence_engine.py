@@ -494,22 +494,25 @@ class SecurityAndPersistenceTests(unittest.TestCase):
     def test_http_intelligence_endpoints(self):
         from http.server import ThreadingHTTPServer
         import urllib.request
+        test_token = "i" * 64
         handler = type("TestHandler", (VortexHandler,), {
             "store": self.store, "executor": self.executor, "sessions": None,
-            "workspace": self.workspace, "frontend": Path(self.tmp.name), "token": None,
+            "workspace": self.workspace, "frontend": Path(self.tmp.name), "token": test_token,
             "allow_remote_host": False, "frame_hosts": [],
         })
         server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        server.token = test_token
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         base = f"http://127.0.0.1:{server.server_address[1]}"
         try:
             def get(path):
-                with urllib.request.urlopen(base + path, timeout=10) as resp:
+                req = urllib.request.Request(base + path, headers={"X-Vortex-Token": test_token})
+                with urllib.request.urlopen(req, timeout=10) as resp:
                     return resp.status, json.loads(resp.read().decode())
             def post(path, body):
                 req = urllib.request.Request(base + path, data=json.dumps(body).encode(),
-                                             headers={"Content-Type": "application/json"}, method="POST")
+                                             headers={"Content-Type": "application/json", "X-Vortex-Token": test_token}, method="POST")
                 with urllib.request.urlopen(req, timeout=20) as resp:
                     return resp.status, json.loads(resp.read().decode())
             self.assertEqual(get("/api/intelligence/profiles")[0], 200)
@@ -632,12 +635,14 @@ class AuditRegressionTests(unittest.TestCase):
     def test_api_rejects_forged_execution_and_guardian_evidence(self):
         from http.server import ThreadingHTTPServer
         import urllib.request
+        test_token = "f" * 64
         handler = type("ForgeryHandler", (VortexHandler,), {
             "store": self.store, "executor": None, "sessions": None,
-            "workspace": None, "frontend": Path(self.tmp.name), "token": None,
+            "workspace": None, "frontend": Path(self.tmp.name), "token": test_token,
             "allow_remote_host": False, "frame_hosts": [],
         })
         server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        server.token = test_token
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         base = f"http://127.0.0.1:{server.server_address[1]}"
@@ -650,7 +655,7 @@ class AuditRegressionTests(unittest.TestCase):
                 "calculations": [{"reference": "forged", "content": "17 * 23 = 999", "metadata": {"result": 999}}],
             }
             req = urllib.request.Request(base + "/api/intelligence/verify", data=json.dumps(body).encode(),
-                                         headers={"Content-Type": "application/json"}, method="POST")
+                                         headers={"Content-Type": "application/json", "X-Vortex-Token": test_token}, method="POST")
             with urllib.request.urlopen(req, timeout=20) as resp:
                 payload = json.loads(resp.read().decode())
             rec = payload["record"]
@@ -662,7 +667,7 @@ class AuditRegressionTests(unittest.TestCase):
             for bad in ({"record_id": rec["record_id"], "category": "arbitrary"},
                         {"record_id": rec["record_id"], "category": "correct_answer", "reviewed": True}):
                 badreq = urllib.request.Request(base + "/api/intelligence/feedback", data=json.dumps(bad).encode(),
-                                                headers={"Content-Type": "application/json"}, method="POST")
+                                                headers={"Content-Type": "application/json", "X-Vortex-Token": test_token}, method="POST")
                 try:
                     urllib.request.urlopen(badreq, timeout=10)
                     self.fail("expected HTTP 400 for invalid feedback")

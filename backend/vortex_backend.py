@@ -27,6 +27,7 @@ import shutil
 import signal
 import socket
 import sqlite3
+import ssl
 import stat
 import struct
 import subprocess
@@ -78,7 +79,7 @@ except ImportError:  # direct `python backend/vortex_backend.py`
 SCHEMA_VERSION = 1
 APP_VERSION = "0.3.0"
 REDACTION_RE = re.compile(
-    r"(?i)(bearer\s+|password\s*[=:]\s*|token\s*[=:]\s*|api[_-]?key\s*[=:]\s*|secret\s*[=:]\s*)([^\s,;]+)"
+    r"(?i)(bearer\s+|basic\s+|token\s+|x-vortex-token\s*[=:]\s*|x-api-key\s*[=:]\s*|set-cookie\s*:\s*|cookie\s*:\s*|password\s*[=:]\s*|token\s*[=:]\s*|api[_-]?key\s*[=:]\s*|secret\s*[=:]\s*)([^\s,;]+)"
 )
 ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)|[@-_])")
 CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -277,8 +278,28 @@ def sanitize(text: str) -> str:
 
 
 def redact(text: str) -> str:
-    text = sanitize(text)
-    return REDACTION_RE.sub(lambda m: m.group(1) + "[REDACTED]", text)
+    cleaned = sanitize(text)
+    cleaned = REDACTION_RE.sub(lambda m: m.group(1) + "[REDACTED]", cleaned)
+    try:
+        cleaned = _load("providers.keys").redact_secrets(cleaned)
+    except Exception:
+        pass
+    return cleaned
+
+
+def _redact_payload(value: Any, _depth: int = 0) -> Any:
+    """Recursively redact string values inside audit/telemetry payloads."""
+    if _depth > 8:
+        return "[TRUNCATED]"
+    if isinstance(value, str):
+        return redact(value)
+    if isinstance(value, dict):
+        return {str(k): _redact_payload(v, _depth + 1) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_payload(v, _depth + 1) for v in value]
+    if isinstance(value, tuple):
+        return [_redact_payload(v, _depth + 1) for v in value]
+    return value
 
 
 def sanitize_pty(text: str) -> str:
@@ -381,9 +402,7 @@ def runtime_root() -> Path:
     else:
         base = data_root() / "runtime" if os.getuid() == 0 else Path(os.environ.get("XDG_RUNTIME_DIR", str(data_root() / "runtime"))).expanduser()
         root = base / "vortex"
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    try: root.chmod(0o700)
-    except OSError: pass
+    root = _secure_runtime_dir(root)
     return root
 
 
@@ -439,10 +458,245 @@ def process_alive(identity: Any) -> bool:
     return True
 
 
-def write_runtime_metadata(host: str, port: int, token: str | None) -> Path:
-    path = runtime_root() / "sidecar.json"
-    atomic_write(path, canonical({"pid": os.getpid(), "host": host, "port": port, "token": token, "created_at": now_iso()}), mode=0o600)
+MIN_SIDECAR_TOKEN_LENGTH = 32
+MAX_SIDECAR_TOKEN_LENGTH = 256
+AUTH_RATE_MAX_CRED_FAILURES = 10
+AUTH_RATE_MAX_UNAUTH_REQUESTS = 30
+AUTH_RATE_WINDOW_SECONDS = 60.0
+AUTH_RATE_LOCKOUT_SECONDS = 120.0
+AUTH_RATE_MAX_CLIENTS = 4096
+RUNTIME_METADATA_FILE = "sidecar.json"
+RUNTIME_TOKEN_FILE = "sidecar.token"
+
+
+def generate_sidecar_token() -> str:
+    """Generate a CSPRNG capability token with 256 bits of entropy."""
+    return secrets.token_urlsafe(32)
+
+
+def validate_sidecar_token(token: str | None) -> str:
+    """Validate that a sidecar capability token meets mandatory policy."""
+    if not isinstance(token, str):
+        raise ValueError(f"sidecar capability token must be a string of at least {MIN_SIDECAR_TOKEN_LENGTH} characters")
+    if len(token) < MIN_SIDECAR_TOKEN_LENGTH or len(token) > MAX_SIDECAR_TOKEN_LENGTH:
+        raise ValueError(f"sidecar capability token must be between {MIN_SIDECAR_TOKEN_LENGTH} and {MAX_SIDECAR_TOKEN_LENGTH} characters")
+    if any(ord(char) <= 0x20 or ord(char) == 0x7f for char in token):
+        raise ValueError("sidecar capability token must not contain whitespace or control characters")
+    return token
+
+
+def token_fingerprint(token: str | None) -> str | None:
+    """Non-secret stable identifier for auditing/metadata (never the token)."""
+    if not isinstance(token, str) or not token:
+        return None
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+
+
+def read_sidecar_token_from_stdin() -> str:
+    """Read a bounded capability token from stdin to avoid /proc/<pid>/environ."""
+    raw = sys.stdin.buffer.read(MAX_SIDECAR_TOKEN_LENGTH + 64)
+    if len(raw) > MAX_SIDECAR_TOKEN_LENGTH + 63:
+        raise ValueError("capability token on stdin exceeds the allowed size")
+    try:
+        token = raw.decode("utf-8").strip("\r\n")
+    except UnicodeDecodeError as exc:
+        raise ValueError("capability token on stdin is not valid UTF-8") from exc
+    return validate_sidecar_token(token)
+
+
+def _secure_runtime_dir(path: Path) -> Path:
+    """Ensure the runtime directory is a real, owner-only 0o700 directory."""
+    if path.is_symlink():
+        raise PermissionError("runtime directory must not be a symlink")
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+    details = path.lstat()
+    if not stat.S_ISDIR(details.st_mode) or stat.S_ISLNK(details.st_mode):
+        raise PermissionError("runtime directory is not a regular directory")
+    if details.st_uid != os.geteuid():
+        raise PermissionError("runtime directory is not owned by the current user")
+    if stat.S_IMODE(details.st_mode) & 0o077:
+        raise PermissionError("runtime directory permissions must be owner-only (0700)")
     return path
+
+
+def _validate_tls_file(raw_path: str | None, *, label: str, require_private_mode: bool = False) -> Path:
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise ValueError(f"{label} path is required")
+    path = Path(raw_path).expanduser()
+    if path.is_symlink():
+        raise ValueError(f"{label} must not be a symlink")
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError(f"{label} could not be opened safely: {exc.strerror or exc}") from exc
+    try:
+        details = os.fstat(fd)
+        if not stat.S_ISREG(details.st_mode):
+            raise ValueError(f"{label} must be a regular file")
+        if details.st_uid not in {os.geteuid(), 0}:
+            raise ValueError(f"{label} must be owned by the current user or root")
+        if require_private_mode and (stat.S_IMODE(details.st_mode) & 0o077):
+            raise ValueError(f"{label} permissions are too permissive; restrict to owner-only (0600)")
+    finally:
+        os.close(fd)
+    return path.resolve(strict=True)
+
+
+def build_tls_context(tls_cert: str, tls_key: str) -> ssl.SSLContext:
+    """Build a hardened TLSv1.2+ server SSLContext from validated cert/key files."""
+    cert_path = _validate_tls_file(tls_cert, label="TLS certificate", require_private_mode=False)
+    key_path = _validate_tls_file(tls_key, label="TLS private key", require_private_mode=True)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    if hasattr(ssl, "OP_NO_COMPRESSION"):
+        context.options |= ssl.OP_NO_COMPRESSION
+    if hasattr(ssl, "OP_CIPHER_SERVER_PREFERENCE"):
+        context.options |= ssl.OP_CIPHER_SERVER_PREFERENCE
+    context.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+    return context
+
+
+class AuthRateLimiter:
+    """Bounded per-client sliding-window rate limiter for authentication attempts."""
+
+    def __init__(
+        self,
+        *,
+        max_cred_failures: int = AUTH_RATE_MAX_CRED_FAILURES,
+        max_unauth_requests: int = AUTH_RATE_MAX_UNAUTH_REQUESTS,
+        window_seconds: float = AUTH_RATE_WINDOW_SECONDS,
+        lockout_seconds: float = AUTH_RATE_LOCKOUT_SECONDS,
+        max_clients: int = AUTH_RATE_MAX_CLIENTS,
+    ) -> None:
+        self.max_cred_failures = max(1, int(max_cred_failures))
+        self.max_unauth_requests = max(1, int(max_unauth_requests))
+        self.window_seconds = max(1.0, float(window_seconds))
+        self.lockout_seconds = max(1.0, float(lockout_seconds))
+        self.max_clients = max(16, int(max_clients))
+        self._lock = threading.Lock()
+        self._cred_failures: dict[str, list[float]] = {}
+        self._unauth_hits: dict[str, list[float]] = {}
+        self._locked_until: dict[str, float] = {}
+
+    def _prune_map(self, mapping: dict[str, list[float]], now: float) -> None:
+        cutoff = now - self.window_seconds
+        expired = [key for key, times in mapping.items() if not times or times[-1] <= cutoff]
+        for key in expired:
+            mapping.pop(key, None)
+        while len(mapping) >= self.max_clients:
+            oldest_key = min(mapping, key=lambda key: mapping[key][-1] if mapping[key] else 0.0)
+            mapping.pop(oldest_key, None)
+
+    def check(self, client_ip: str) -> tuple[bool, int]:
+        """Return (allowed, retry_after_seconds)."""
+        key = str(client_ip or "unknown")[:128]
+        now = time.monotonic()
+        with self._lock:
+            until = self._locked_until.get(key)
+            if until is None:
+                return True, 0
+            if until <= now:
+                self._locked_until.pop(key, None)
+                return True, 0
+            return False, max(1, int(until - now) + 1)
+
+    def record_failure(self, client_ip: str, *, credential_supplied: bool) -> tuple[bool, int, int]:
+        """Record an auth failure. Returns (locked_now, retry_after, failure_count)."""
+        key = str(client_ip or "unknown")[:128]
+        now = time.monotonic()
+        cutoff = now - self.window_seconds
+        with self._lock:
+            until = self._locked_until.get(key)
+            if until is not None and until > now:
+                return True, max(1, int(until - now) + 1), len(self._cred_failures.get(key, []))
+            if until is not None:
+                self._locked_until.pop(key, None)
+            target_map = self._cred_failures if credential_supplied else self._unauth_hits
+            limit = self.max_cred_failures if credential_supplied else self.max_unauth_requests
+            self._prune_map(target_map, now)
+            hits = [stamp for stamp in target_map.get(key, []) if stamp > cutoff]
+            hits.append(now)
+            target_map[key] = hits
+            if len(hits) >= limit:
+                if len(self._locked_until) >= self.max_clients:
+                    oldest_lock = min(self._locked_until, key=lambda k: self._locked_until[k])
+                    self._locked_until.pop(oldest_lock, None)
+                self._locked_until[key] = now + self.lockout_seconds
+                return True, max(1, int(self.lockout_seconds)), len(hits)
+            return False, 0, len(hits)
+
+    def record_success(self, client_ip: str) -> None:
+        key = str(client_ip or "unknown")[:128]
+        with self._lock:
+            self._cred_failures.pop(key, None)
+            self._unauth_hits.pop(key, None)
+            self._locked_until.pop(key, None)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._cred_failures.clear()
+            self._unauth_hits.clear()
+            self._locked_until.clear()
+
+
+def write_runtime_metadata(
+    host: str,
+    port: int,
+    token: str,
+    *,
+    scheme: str = "http",
+    tls: bool = False,
+    runtime_dir: Path | None = None,
+) -> Path:
+    """Persist owner-only runtime metadata separately from the capability token."""
+    validated_token = validate_sidecar_token(token)
+    root = _secure_runtime_dir(runtime_dir if runtime_dir is not None else runtime_root())
+    token_path = root / RUNTIME_TOKEN_FILE
+    if token_path.is_symlink():
+        raise PermissionError("runtime token path must not be a symlink")
+    atomic_write(token_path, validated_token + "\n", mode=0o600)
+    meta_path = root / RUNTIME_METADATA_FILE
+    if meta_path.is_symlink():
+        raise PermissionError("runtime metadata path must not be a symlink")
+    metadata = {
+        "pid": os.getpid(),
+        "host": host,
+        "port": port,
+        "scheme": "https" if tls or scheme == "https" else "http",
+        "tls": bool(tls),
+        "auth_required": True,
+        "token_fingerprint": token_fingerprint(validated_token),
+        "token_file": RUNTIME_TOKEN_FILE,
+        "created_at": now_iso(),
+    }
+    atomic_write(meta_path, canonical(metadata), mode=0o600)
+    return meta_path
+
+
+def remove_runtime_metadata(runtime_file: Path | None) -> None:
+    """Remove sidecar.json and sidecar.token only if owned by this process."""
+    if runtime_file is None:
+        return
+    try:
+        data = json.loads(read_owner_text(runtime_file, max_bytes=16 * 1024))
+        if isinstance(data, dict) and data.get("pid") != os.getpid():
+            return
+    except (OSError, ValueError):
+        return
+    token_file = runtime_file.parent / RUNTIME_TOKEN_FILE
+    for target in (runtime_file, token_file):
+        try:
+            if not target.is_symlink():
+                target.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
 
 
 def read_os_release() -> dict[str, str]:
@@ -680,6 +934,30 @@ def trusted_privilege_broker() -> dict[str, Any]:
     return {"state": "unavailable", "reason": "trusted /usr/bin/sudo was not found"}
 
 
+_DANGEROUS_ENV_EXACT = frozenset({
+    "PATH", "IFS", "CDPATH", "GLOBIGNORE", "FPATH", "ZDOTDIR",
+    "ENV", "BASH_ENV", "PROMPT_COMMAND", "SHELLOPTS", "BASHOPTS",
+    "PERL5OPT", "PERL5LIB", "PERLLIB", "RUBYOPT", "RUBYLIB",
+    "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "CLASSPATH",
+    "GCONV_PATH", "LOCPATH", "NLSPATH", "TMPDIR", "HOSTALIASES",
+    "OPENSSL_CONF", "OPENSSL_MODULES", "CURL_HOME", "WGETRC",
+    "GIT_SSH", "GIT_SSH_COMMAND", "GIT_EXTERNAL_DIFF", "GIT_EXEC_PATH",
+    "GIT_PAGER", "PAGER", "EDITOR", "VISUAL", "BROWSER",
+    "DBUS_SESSION_BUS_ADDRESS", "VORTEX_SIDECAR_TOKEN",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+})
+_DANGEROUS_ENV_PREFIXES = ("LD_", "DYLD_", "PYTHON", "NODE_", "XDG_")
+
+
+def is_dangerous_env_key(key: str) -> bool:
+    """True when an environment variable name can alter loaders, interpreters, or hooks."""
+    name = str(key or "")
+    if name in _DANGEROUS_ENV_EXACT:
+        return True
+    return name.startswith(_DANGEROUS_ENV_PREFIXES)
+
+
 def minimal_env(tty: bool, additions: dict[str, str] | None = None) -> dict[str, str]:
     # Preserve the sidecar's already-selected owner-local state roots so a
     # reviewed CLI launched inside a managed PTY opens the same plan database
@@ -696,7 +974,9 @@ def minimal_env(tty: bool, additions: dict[str, str] | None = None) -> dict[str,
     env["PATH"] = CONTROLLED_PATH
     if additions:
         for key, value in additions.items():
-            if key == "PATH":
+            if not isinstance(key, str) or not isinstance(value, str):
+                continue
+            if is_dangerous_env_key(key):
                 continue
             if re.fullmatch(r"[A-Z_][A-Z0-9_]{0,63}", key) and "=" not in value and "\x00" not in value:
                 env[key] = value
@@ -868,10 +1148,21 @@ class Store:
         self.db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.lock = threading.RLock()
         self._init_db()
+        self._tighten_db_permissions()
+
+    def _tighten_db_permissions(self) -> None:
+        """Keep database directory (0700) and SQLite main/WAL/SHM/journal files (0600) owner-only."""
         try:
-            self.db_path.chmod(0o600)
+            self.db_path.parent.chmod(0o700)
         except OSError:
             pass
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            candidate = Path(str(self.db_path) + suffix)
+            try:
+                if candidate.exists() and not candidate.is_symlink():
+                    candidate.chmod(0o600)
+            except OSError:
+                pass
 
     def _connection(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=5, isolation_level=None)
@@ -1019,32 +1310,42 @@ class Store:
             db.execute("UPDATE sessions SET status='unknown_after_crash', termination_reason='sidecar_restart' WHERE status IN ('starting','running')")
 
     def append_audit(self, event_type: str, payload: dict[str, Any]) -> str:
+        safe_payload = _redact_payload(payload if isinstance(payload, dict) else {"value": payload})
         with self.lock, self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             last = db.execute("SELECT event_hash FROM audit_events ORDER BY sequence DESC LIMIT 1").fetchone()
             previous = last[0] if last else "0" * 64
             event_id = secrets.token_hex(16)
             at = now_iso()
-            body = {"event_id": event_id, "at": at, "event_type": event_type, "payload": payload, "previous_hash": previous}
+            body = {"event_id": event_id, "at": at, "event_type": event_type, "payload": safe_payload, "previous_hash": previous}
             event_hash = hashlib.sha256((previous + canonical(body)).encode()).hexdigest()
-            db.execute("INSERT INTO audit_events(event_id, at, event_type, payload_json, previous_hash, event_hash) VALUES (?,?,?,?,?,?)", (event_id, at, event_type, canonical(payload), previous, event_hash))
+            db.execute("INSERT INTO audit_events(event_id, at, event_type, payload_json, previous_hash, event_hash) VALUES (?,?,?,?,?,?)", (event_id, at, event_type, canonical(safe_payload), previous, event_hash))
             db.execute("COMMIT")
-            return event_id
+        self._tighten_db_permissions()
+        return event_id
 
     def verify_audit(self) -> dict[str, Any]:
         previous = "0" * 64
+        last_seq = 0
         checked = 0
+        hex64 = re.compile(r"^[0-9a-f]{64}$")
         with self.connect() as db:
             rows = db.execute("SELECT * FROM audit_events ORDER BY sequence")
             for row in rows:
+                seq = int(row["sequence"])
+                if seq <= last_seq:
+                    return {"valid": False, "checked": seq, "error": "audit sequence is not strictly increasing"}
+                last_seq = seq
+                if not hex64.fullmatch(str(row["previous_hash"] or "")) or not hex64.fullmatch(str(row["event_hash"] or "")):
+                    return {"valid": False, "checked": seq, "error": "audit hash format is invalid"}
                 try:
                     payload = json.loads(row["payload_json"])
                 except (TypeError, ValueError):
-                    return {"valid": False, "checked": row["sequence"], "error": "audit payload is not valid JSON"}
+                    return {"valid": False, "checked": seq, "error": "audit payload is not valid JSON"}
                 body = {"event_id": row["event_id"], "at": row["at"], "event_type": row["event_type"], "payload": payload, "previous_hash": previous}
                 expected = hashlib.sha256((previous + canonical(body)).encode()).hexdigest()
                 if row["previous_hash"] != previous or row["event_hash"] != expected:
-                    return {"valid": False, "checked": row["sequence"], "error": "audit hash mismatch"}
+                    return {"valid": False, "checked": seq, "error": "audit hash mismatch"}
                 previous = row["event_hash"]
                 checked += 1
         return {"valid": True, "checked": checked, "head": previous}
@@ -1173,6 +1474,10 @@ class Store:
                 with temp.open("rb") as handle:
                     os.fsync(handle.fileno())
                 os.replace(temp, dest)
+                try:
+                    os.chmod(dest, 0o600)
+                except OSError:
+                    pass
                 temp = None
                 try:
                     directory_fd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
@@ -1262,7 +1567,7 @@ class Store:
     def list_sessions(self) -> list[dict[str, Any]]:
         with self.connect() as db:
             rows = db.execute("SELECT * FROM sessions ORDER BY started_at DESC LIMIT 100").fetchall()
-        return [{"id": r["id"], "name": r["name"], "shell": r["shell"], "cwd": r["cwd"], "command": json.loads(r["command_json"]), "pid": r["pid"], "cols": r["cols"], "rows": r["rows"], "status": r["status"], "started_at": r["started_at"], "ended_at": r["ended_at"], "last_activity": r["last_activity"], "exit_code": r["exit_code"], "signal": r["signal"], "termination_reason": r["termination_reason"]} for r in rows]
+        return [{"id": r["id"], "name": r["name"], "shell": r["shell"], "cwd": r["cwd"], "command": json.loads(r["command_json"]), "pid": r["pid"], "cols": r["cols"], "rows": r["rows"], "status": r["status"], "started_at": r["started_at"], "ended_at": r["ended_at"], "last_activity": r["last_activity"], "exit_code": r["exit_code"], "signal": r["signal"], "termination_reason": r["termination_reason"], "execution_surface": "interactive_pty", "isolation_state": "UNSANDBOXED_APPROVED", "pty_isolated": False} for r in rows]
 
     def get_session_record(self, session_id: str) -> dict[str, Any] | None:
         # Point lookups must not inherit list_sessions()'s UI-oriented 100-row
@@ -1271,7 +1576,7 @@ class Store:
             r = db.execute("SELECT * FROM sessions WHERE id=?", (session_id,)).fetchone()
         if not r:
             return None
-        return {"id": r["id"], "name": r["name"], "shell": r["shell"], "cwd": r["cwd"], "command": json.loads(r["command_json"]), "pid": r["pid"], "cols": r["cols"], "rows": r["rows"], "status": r["status"], "started_at": r["started_at"], "ended_at": r["ended_at"], "last_activity": r["last_activity"], "exit_code": r["exit_code"], "signal": r["signal"], "termination_reason": r["termination_reason"]}
+        return {"id": r["id"], "name": r["name"], "shell": r["shell"], "cwd": r["cwd"], "command": json.loads(r["command_json"]), "pid": r["pid"], "cols": r["cols"], "rows": r["rows"], "status": r["status"], "started_at": r["started_at"], "ended_at": r["ended_at"], "last_activity": r["last_activity"], "exit_code": r["exit_code"], "signal": r["signal"], "termination_reason": r["termination_reason"], "execution_surface": "interactive_pty", "isolation_state": "UNSANDBOXED_APPROVED", "pty_isolated": False}
 
 
     def save_artifact(self, artifact: dict[str, Any], operation_id: str | None = None) -> None:
@@ -1412,7 +1717,12 @@ class SessionManager:
             raise PolicyError("session executable is unavailable or blocked")
         session_id = secrets.token_hex(16)
         started = now_iso()
-        session: dict[str, Any] = {"id": session_id, "name": redact(str(name or "local shell"))[:120], "shell": shell_path, "cwd": str(cwd), "command": argv, "pid": None, "cols": cols_i, "rows": rows_i, "status": "starting", "started_at": started, "ended_at": None, "last_activity": started, "exit_code": None, "signal": None, "termination_reason": None}
+        session: dict[str, Any] = {
+            "id": session_id, "name": redact(str(name or "local shell"))[:120], "shell": shell_path, "cwd": str(cwd),
+            "command": argv, "pid": None, "cols": cols_i, "rows": rows_i, "status": "starting", "started_at": started,
+            "ended_at": None, "last_activity": started, "exit_code": None, "signal": None, "termination_reason": None,
+            "execution_surface": "interactive_pty", "isolation_state": "UNSANDBOXED_APPROVED", "pty_isolated": False,
+        }
         # pty.fork creates a controlling terminal for the child. The child
         # executes immediately with argv/env and never interprets a command
         # string; the parent retains the master for streaming and resize.
@@ -1452,7 +1762,10 @@ class SessionManager:
         try:
             self._resize_fd(master, cols_i, rows_i)
             # An interactive shell must not outlive a failed authority audit.
-            self.store.append_audit("session_started", {"session_id": session_id, "shell": shell_path, "cwd": str(cwd)})
+            self.store.append_audit("session_started", {
+                "session_id": session_id, "shell": shell_path, "cwd": str(cwd),
+                "execution_surface": "interactive_pty", "isolation_state": "UNSANDBOXED_APPROVED", "pty_isolated": False,
+            })
             reader = threading.Thread(target=self._read_loop, args=(session_id,), name=f"vortex-pty-read-{session_id[:6]}", daemon=True)
             waiter = threading.Thread(target=self._wait_loop, args=(session_id,), name=f"vortex-pty-wait-{session_id[:6]}", daemon=True)
             with self.lock:
@@ -1735,9 +2048,10 @@ def normalize_target(raw: str) -> str:
         return str(address)
     except ValueError:
         pass
-    if not HOST_RE.fullmatch(value) or ".." in value or any(len(label) > 63 or label.startswith("-") or label.endswith("-") for label in value.split(".")):
+    host_value = value.rstrip(".")
+    if not HOST_RE.fullmatch(host_value) or ".." in host_value or any(len(label) > 63 or label.startswith("-") or label.endswith("-") for label in host_value.split(".")):
         raise PolicyError("target is not a hostname, IP, or URL")
-    return value.lower()
+    return host_value.lower()
 
 
 def attach_engagement_scope(store: Store, engagement: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -1757,14 +2071,16 @@ def attach_engagement_scope(store: Store, engagement: dict[str, Any] | None) -> 
 
 
 def plan_requires_engagement(plan: dict[str, Any]) -> bool:
-    """Assessment/SSH outbound work needs an engagement. apt/systemd mutations do not."""
+    """Assessment/SSH/unknown/outbound work needs an engagement. apt/systemd mutations do not."""
     if plan.get("scope", {}).get("targets"):
         return True
     for spec in plan.get("commands") or []:
-        adapter = spec.get("adapter_id") or ""
-        if adapter.startswith("security.") or adapter == "linux.ssh.connection":
+        adapter = str(spec.get("adapter_id") or "")
+        if adapter in {"linux.packages.apt", "linux.systemd.mutate"}:
+            continue
+        if adapter.startswith("security.") or adapter in {"linux.ssh.connection", "linux.host.tool"}:
             return True
-        if spec.get("network_class") == "outbound-read":
+        if str(spec.get("network_class") or "unknown") not in {"no-network", "loopback-only"}:
             return True
     return False
 
@@ -1772,7 +2088,14 @@ def plan_requires_engagement(plan: dict[str, Any]) -> bool:
 def target_in_engagement(target: str, engagement: dict[str, Any]) -> bool:
     normalized = normalize_target(target)
     parsed_target = urllib.parse.urlparse(normalized)
-    target_host = parsed_target.hostname if parsed_target.scheme else normalized.split("/", 1)[0]
+    raw_t_host = (parsed_target.hostname if parsed_target.scheme else normalized.split("/", 1)[0]).strip().strip("[]").rstrip(".").lower()
+    try:
+        t_ip = ipaddress.ip_address(raw_t_host)
+        if isinstance(t_ip, ipaddress.IPv6Address) and t_ip.ipv4_mapped is not None:
+            raw_t_host = str(t_ip.ipv4_mapped)
+    except ValueError:
+        pass
+    target_host = raw_t_host
 
     def effective_port(parsed: urllib.parse.ParseResult) -> int | None:
         if not parsed.scheme:
@@ -1784,7 +2107,14 @@ def target_in_engagement(target: str, engagement: dict[str, Any]) -> bool:
         if normalized == allowed_n:
             return True
         parsed_allowed = urllib.parse.urlparse(allowed_n)
-        allowed_host = parsed_allowed.hostname if parsed_allowed.scheme else allowed_n.split("/", 1)[0]
+        raw_a_host = (parsed_allowed.hostname if parsed_allowed.scheme else allowed_n.split("/", 1)[0]).strip().strip("[]").rstrip(".").lower()
+        try:
+            a_ip = ipaddress.ip_address(raw_a_host)
+            if isinstance(a_ip, ipaddress.IPv6Address) and a_ip.ipv4_mapped is not None:
+                raw_a_host = str(a_ip.ipv4_mapped)
+        except ValueError:
+            pass
+        allowed_host = raw_a_host
 
         # A CIDR authorization covers contained IPs and narrower IP networks,
         # including an HTTP(S) URL whose literal host is in that network.
@@ -2606,7 +2936,7 @@ def build_plan(store: Store, request: str, cwd_raw: str | None = None, engagemen
                 elif tool == "curl":
                     if not all(target.lower().startswith(("http://", "https://")) for target in normalized):
                         raise PolicyError("curl adapter requires an explicit HTTP(S) URL")
-                    args = ["curl", "--disable", "--fail", "--silent", "--show-error", "--max-time", "15", "--proto", "=http,https", "--dump-header", "-", "--output", "/dev/null", normalized[0]]
+                    args = ["curl", "--disable", "--fail", "--silent", "--show-error", "--max-redirs", "0", "--max-time", "15", "--proto", "=http,https", "--dump-header", "-", "--output", "/dev/null", normalized[0]]
                     adapter_id = "security.http.headers"
                     explanation = "Inspect real HTTP response headers without following redirects; any Location target requires a fresh scope check."
                 elif tool == "ping":
@@ -3150,7 +3480,7 @@ def build_plan(store: Store, request: str, cwd_raw: str | None = None, engagemen
             settings_now = {}
         if settings_now.get("host_tool_access") is True:
             try:
-                host_match = _load("tools.hostscan").match_request(request)
+                host_match = _load("tools.hostscan").match_request(request, cwd=cwd)
             except Exception:
                 host_match = None
         if host_match and host_match.get("status") == "rejected":
@@ -3190,9 +3520,9 @@ def build_plan(store: Store, request: str, cwd_raw: str | None = None, engagemen
                         status = "clarified"
                         notes.append("This discovered host tool contacts the network. Create an authorized engagement with a target before it can run.")
                 else:
-                    targets = re.findall(r"https?://[^\s,]+|\b(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}\b|\b(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?\b", request)
+                    raw_targets = list(host_match.get("targets") or [])
                     try:
-                        normalized = [normalize_target(t.rstrip(".,")) for t in targets] if targets else list(engagement.get("targets") or [])[:1]
+                        normalized = [normalize_target(t.rstrip(".,")) for t in raw_targets]
                     except PolicyError as exc:
                         raise PolicyError(str(exc)) from exc
                     out_scope = [target for target in normalized if not target_in_engagement(target, engagement)]
@@ -3201,7 +3531,11 @@ def build_plan(store: Store, request: str, cwd_raw: str | None = None, engagemen
                     except Exception:
                         scope_mod = None
                     excluded_hits = [] if out_scope else (list(normalized) if scope_mod is None else [target for target in normalized if scope_mod.excluded(target, engagement)])
-                    if not normalized:
+                    adapter_id = str(host_match.get("adapter_id") or "")
+                    if not adapter_id or adapter_id == "linux.host.tool":
+                        status = "clarified"
+                        notes.append("Generic unvalidated host-tool execution is disabled; a dedicated typed adapter is required.")
+                    elif not normalized:
                         status = "clarified"
                         notes.append("Tell Vortex Terminal the exact authorized hostname, URL, IP, or CIDR target for this host tool.")
                     elif out_scope:
@@ -3216,25 +3550,31 @@ def build_plan(store: Store, request: str, cwd_raw: str | None = None, engagemen
                         notes.append(f"TOOL MISSING: {tool_name}. The host probe found no executable; no output exists.")
                     else:
                         spec = command_spec(tool_name, argv, cwd, risk=risk, network=network, required=tool_name, scope=normalized, explanation=str(host_match.get("explanation") or ""), timeout=180)
-                        spec["adapter_id"] = str(host_match.get("adapter_id") or "linux.host.tool")
+                        spec["adapter_id"] = adapter_id
                         spec["adapter_version"] = "1"
                         spec["adapter_limits"] = {"timeout_seconds": 180}
+                        spec["schema_validated"] = True
                         specs.append(spec)
                         status = "planned"
-                        notes.append("Host-tool access is enabled. Guardian still authorizes execution; argv is typed and shell-free.")
+                        notes.append("Host-tool access is enabled via a dedicated typed adapter schema. Guardian still authorizes execution; argv is typed and shell-free.")
                         notes.append(f"Discovered tool source: {host_match.get('source')}. License: {host_match.get('license') or 'unknown'}.")
             else:
-                if probe_executable(tool_name)["state"] != "installed":
+                adapter_id = str(host_match.get("adapter_id") or "")
+                if not adapter_id or adapter_id == "linux.host.tool":
+                    status = "clarified"
+                    notes.append("Generic unvalidated host-tool execution is disabled; only --help/--version or a typed adapter is allowed.")
+                elif probe_executable(tool_name)["state"] != "installed":
                     status = "unavailable"
                     missing.append(tool_name)
                     notes.append(f"TOOL MISSING: {tool_name}.")
                 else:
                     spec = command_spec(tool_name, argv, cwd, risk=risk, network=network, required=tool_name, explanation=str(host_match.get("explanation") or ""), timeout=15 if host_match.get("help_only") else 180)
-                    spec["adapter_id"] = str(host_match.get("adapter_id") or "linux.host.help")
+                    spec["adapter_id"] = adapter_id
                     spec["adapter_version"] = "1"
+                    spec["schema_validated"] = bool(host_match.get("schema_validated"))
                     specs.append(spec)
                     status = "planned"
-                    notes.append("Host-tool access is enabled for a local help/version or no-network discovered tool. Guardian still authorizes execution.")
+                    notes.append("Host-tool access is enabled for an explicit --help/--version probe or typed no-network adapter. Guardian still authorizes execution.")
         else:
             kind = "abstain"
             status = "clarified"
@@ -3307,6 +3647,7 @@ class ExecutionManager:
         self.cancel_events: dict[str, threading.Event] = {}
         self.processes: dict[str, subprocess.Popen[bytes]] = {}
         self.privilege_brokers: dict[str, dict[str, Any]] = {}
+        self._op_engagements: dict[str, dict[str, Any]] = {}
         self.lock = threading.Lock()
         self._closing = False
         # Every operation this manager starts is stamped with this process
@@ -3359,6 +3700,20 @@ class ExecutionManager:
                 raise PermissionError(privilege_broker.get("reason") or "trusted sudo broker unavailable")
         if time.time() > datetime.fromisoformat(plan["expires_at"]).timestamp():
             raise TimeoutError("plan expired")
+        # Evaluate unconditional Guardian hard-blocks (destructive classes,
+        # disabled generic linux.host.tool) before engagement lookup so the
+        # refusal names the actual policy violation.
+        try:
+            _guardian_mod = _load("security.guardian")
+            _display = " ".join(str(s.get("display") or "") for s in plan.get("commands") or [])
+            if _guardian_mod.looks_destructive(_display) or any(str(s.get("adapter_id") or "") == "linux.host.tool" for s in plan.get("commands") or []):
+                _pre_verdict = _guardian_mod.evaluate(plan, {"profile": "safe", "auto_low_risk": False, "offline": offline, "allow_root": False}, None)
+                if _pre_verdict.get("blocked"):
+                    raise PolicyError("Guardian blocked this plan: " + "; ".join((_pre_verdict.get("reasons") or ["blocked"])[:4]))
+        except PolicyError:
+            raise
+        except Exception as exc:
+            raise PolicyError("Guardian could not evaluate this plan") from exc
         needs_scope = plan_requires_engagement(plan)
         if needs_scope:
             engagement = self.store.get_engagement(plan["engagement_id"]) if plan.get("engagement_id") else None
@@ -3406,6 +3761,8 @@ class ExecutionManager:
             event = threading.Event()
             if privilege_broker:
                 self.privilege_brokers[op["id"]] = privilege_broker
+            if needs_scope and engagement:
+                self._op_engagements[op["id"]] = dict(engagement)
             if self._closing:
                 # shutdown raced an already-claimed plan; register a cancelled
                 # worker so the durable operation reaches a terminal state.
@@ -3582,6 +3939,18 @@ class ExecutionManager:
         for metadata_key in ("package_observation", "expected_package_state", "expected_dpkg_state"):
             if metadata_key in spec:
                 record[metadata_key] = spec[metadata_key]
+        if str(spec.get("adapter_id") or "") == "linux.host.tool":
+            record.update(
+                status="unavailable",
+                stderr="Generic unvalidated host-tool execution (linux.host.tool) is disabled.",
+                termination_reason="adapter_disabled",
+                ended_at=now_iso(),
+            )
+            try:
+                self.store.append_audit("execution_adapter_blocked", {"operation_id": operation_id, "adapter_id": "linux.host.tool"})
+            except Exception:
+                pass
+            return record
         if spec.get("privilege") == "root-required" and os.getuid() != 0:
             with self.lock:
                 expected_broker = self.privilege_brokers.get(operation_id)
@@ -3596,121 +3965,237 @@ class ExecutionManager:
             record["privilege"] = "sudo-os-authenticated"
         else:
             record["privilege"] = "root" if os.getuid() == 0 else "user"
-        cancel_event = self.cancel_events.get(operation_id)
+        # Phase 2/4: route every managed subprocess through the authoritative
+        # Linux IsolationManager between Guardian and ExecutionManager. For
+        # HTTP(S) adapters under an active engagement, wrap outbound egress
+        # through ScopedEgressProxy (Profile C kernel-enforced netns relay when
+        # available, or honestly labeled Profile B proxy audit otherwise).
         try:
-            proc = subprocess.Popen(execution_argv, cwd=spec["cwd"], env=minimal_env(False, spec.get("env_additions")), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False, start_new_session=True, close_fds=True)
-            with self.lock:
-                self.processes[operation_id] = proc
-            if cancel_event and cancel_event.is_set():
-                try: os.killpg(proc.pid, signal.SIGINT)
-                except ProcessLookupError: pass
-        except FileNotFoundError:
-            record.update(status="unavailable", termination_reason="tool_missing", ended_at=now_iso())
-            return record
-        except OSError as exc:
-            record.update(status="failed", termination_reason=redact(str(exc)), ended_at=now_iso())
-            return record
-        chunks: queue.Queue[tuple[str, bytes]] = queue.Queue(maxsize=EXECUTION_OUTPUT_QUEUE_CHUNKS)
-        def reader(stream: Any, label: str) -> None:
+            from . import sandbox as sandbox_mod
+        except ImportError:
+            import sandbox as sandbox_mod  # type: ignore
+        try:
+            from .security import network_guard as net_guard_mod
+        except ImportError:
+            from security import network_guard as net_guard_mod  # type: ignore
+        isolation_mgr = sandbox_mod.IsolationManager()
+        privileged_approved = (
+            record.get("privilege") in ("sudo-os-authenticated", "root")
+            and spec.get("adapter_id") in sandbox_mod.UNSANDBOXED_REQUIRED_ADAPTERS
+        )
+        with self.lock:
+            op_engagement = self._op_engagements.get(operation_id)
+        adapter_id_str = str(spec.get("adapter_id") or "")
+        egress_proxy = None
+        proxy_env_override: dict[str, str] = {}
+        requested_profile = spec.get("isolation_profile")
+        backends_now = sandbox_mod.probe_backends()
+        if op_engagement and net_guard_mod.supports_proxy_enforcement(adapter_id_str):
+            netns_ready = bool((backends_now.get("netns_proxy") or {}).get("available"))
+            egress_proxy = net_guard_mod.ScopedEgressProxy(
+                op_engagement,
+                use_unix_socket=netns_ready,
+            ).start()
+            if netns_ready:
+                requested_profile = sandbox_mod.PROFILE_C
+            else:
+                proxy_env_override = net_guard_mod.build_proxy_env(egress_proxy.proxy_url)
+        try:
+            iso = isolation_mgr.prepare(
+                execution_argv,
+                spec,
+                allow_unsandboxed=bool(spec.get("allow_unsandboxed") is True),
+                privileged_approved=privileged_approved,
+                requested_profile=requested_profile,
+                egress_proxy_socket=(egress_proxy.socket_path if (egress_proxy and egress_proxy.use_unix_socket) else None),
+                backends=backends_now,
+            )
+            if egress_proxy is not None and not egress_proxy.use_unix_socket and "scoped_egress_proxy" not in iso["controls"]:
+                iso["controls"].append("scoped_egress_proxy")
+            record["isolation"] = {
+                "profile": iso["profile"],
+                "state": iso["state"],
+                "backend": iso["backend"],
+                "controls": iso["controls"],
+                "limits": iso["limits"],
+                "downgraded": iso["downgraded"],
+                "reason": iso["reason"],
+                "execution_surface": iso["execution_surface"],
+            }
+            if not iso["allowed"]:
+                if egress_proxy is not None:
+                    egress_proxy.stop()
+                record.update(
+                    status="unavailable",
+                    stderr=redact(iso["reason"]),
+                    termination_reason=iso["state"],
+                    ended_at=now_iso(),
+                    duration_ms=int((time.monotonic() - started_mono) * 1000),
+                    evidence_digest=hashlib.sha256(iso["reason"].encode("utf-8")).hexdigest(),
+                )
+                try:
+                    self.store.append_audit("execution_isolation_blocked", {
+                        "operation_id": operation_id,
+                        "adapter_id": spec.get("adapter_id"),
+                        "profile": iso["profile"],
+                        "state": iso["state"],
+                        "reason": iso["reason"][:240],
+                    })
+                except Exception:
+                    pass
+                return record
+            execution_argv = iso["argv"]
             try:
-                while True:
-                    chunk = stream.read(65536)
-                    if not chunk:
+                self.store.append_audit("execution_isolation_applied", {
+                    "operation_id": operation_id,
+                    "adapter_id": spec.get("adapter_id"),
+                    "profile": iso["profile"],
+                    "state": iso["state"],
+                    "backend": iso["backend"],
+                    "controls": iso["controls"],
+                    "downgraded": iso["downgraded"],
+                })
+            except Exception:
+                pass
+            cancel_event = self.cancel_events.get(operation_id)
+            child_env = minimal_env(False, spec.get("env_additions"))
+            if proxy_env_override:
+                child_env.update(proxy_env_override)
+            try:
+                proc = subprocess.Popen(execution_argv, cwd=spec["cwd"], env=child_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False, start_new_session=True, close_fds=True)
+                with self.lock:
+                    self.processes[operation_id] = proc
+                if cancel_event and cancel_event.is_set():
+                    try: os.killpg(proc.pid, signal.SIGINT)
+                    except ProcessLookupError: pass
+            except FileNotFoundError:
+                if egress_proxy is not None:
+                    egress_proxy.stop()
+                record.update(status="unavailable", termination_reason="tool_missing", ended_at=now_iso())
+                return record
+            except OSError as exc:
+                if egress_proxy is not None:
+                    egress_proxy.stop()
+                record.update(status="failed", termination_reason=redact(str(exc)), ended_at=now_iso())
+                return record
+            chunks: queue.Queue[tuple[str, bytes]] = queue.Queue(maxsize=EXECUTION_OUTPUT_QUEUE_CHUNKS)
+            def reader(stream: Any, label: str) -> None:
+                try:
+                    while True:
+                        chunk = stream.read(65536)
+                        if not chunk:
+                            break
+                        chunks.put((label, chunk))
+                finally:
+                    stream.close()
+            threads = [threading.Thread(target=reader, args=(proc.stdout, "stdout"), daemon=True), threading.Thread(target=reader, args=(proc.stderr, "stderr"), daemon=True)]
+            for t in threads: t.start()
+            total = 0; truncated = False
+            while proc.poll() is None or any(t.is_alive() for t in threads) or not chunks.empty():
+                if cancel_event and cancel_event.is_set() and proc.poll() is None:
+                    record["termination_reason"] = "cancelled"
+                    try: os.killpg(proc.pid, signal.SIGINT)
+                    except ProcessLookupError: pass
+                    time.sleep(0.15)
+                    if proc.poll() is None:
+                        try: os.killpg(proc.pid, signal.SIGTERM)
+                        except ProcessLookupError: pass
+                    break
+                try:
+                    label, raw = chunks.get(timeout=0.05)
+                except queue.Empty:
+                    label = ""; raw = b""
+                if raw:
+                    cap = max(0, int(spec["output_cap_bytes"]))
+                    remaining = max(0, cap - total)
+                    if remaining:
+                        text = raw[:remaining].decode("utf-8", errors="replace")
+                        record[label] += redact(text)
+                    total += len(raw)
+                    if len(raw) > remaining:
+                        truncated = True
+                        try:
+                            os.killpg(proc.pid, signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
                         break
-                    chunks.put((label, chunk))
-            finally:
-                stream.close()
-        threads = [threading.Thread(target=reader, args=(proc.stdout, "stdout"), daemon=True), threading.Thread(target=reader, args=(proc.stderr, "stderr"), daemon=True)]
-        for t in threads: t.start()
-        total = 0; truncated = False
-        while proc.poll() is None or any(t.is_alive() for t in threads) or not chunks.empty():
-            if cancel_event and cancel_event.is_set() and proc.poll() is None:
-                record["termination_reason"] = "cancelled"
-                try: os.killpg(proc.pid, signal.SIGINT)
-                except ProcessLookupError: pass
-                time.sleep(0.15)
-                if proc.poll() is None:
+                if time.monotonic() - started_mono > spec["timeout_seconds"]:
+                    record["termination_reason"] = "timeout"
                     try: os.killpg(proc.pid, signal.SIGTERM)
                     except ProcessLookupError: pass
-                break
-            try:
-                label, raw = chunks.get(timeout=0.05)
-            except queue.Empty:
-                label = ""; raw = b""
-            if raw:
-                cap = max(0, int(spec["output_cap_bytes"]))
-                remaining = max(0, cap - total)
-                if remaining:
-                    text = raw[:remaining].decode("utf-8", errors="replace")
-                    record[label] += redact(text)
-                total += len(raw)
-                if len(raw) > remaining:
-                    truncated = True
-                    try:
-                        os.killpg(proc.pid, signal.SIGTERM)
-                    except ProcessLookupError:
-                        pass
+                    time.sleep(0.2)
+                    if proc.poll() is None:
+                        try: os.killpg(proc.pid, signal.SIGKILL)
+                        except ProcessLookupError: pass
                     break
-            if time.monotonic() - started_mono > spec["timeout_seconds"]:
-                record["termination_reason"] = "timeout"
-                try: os.killpg(proc.pid, signal.SIGTERM)
-                except ProcessLookupError: pass
-                time.sleep(0.2)
-                if proc.poll() is None:
+            if proc.poll() is None:
+                try: proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
                     try: os.killpg(proc.pid, signal.SIGKILL)
                     except ProcessLookupError: pass
-                break
-        if proc.poll() is None:
-            try: proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                try: os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError: pass
-                proc.wait()
-        # A bounded queue can be full when cancellation/output limits stop the
-        # consumer loop. Drain it after process exit so producers can observe
-        # EOF, close both pipe objects, and terminate instead of leaking blocked
-        # daemon threads. Descendants that inherited a pipe are killed with the
-        # original process group after a short grace period.
-        drain_started = time.monotonic()
-        descendants_killed = False
-        while any(t.is_alive() for t in threads) or not chunks.empty():
-            try:
-                chunks.get(timeout=0.05)
-            except queue.Empty:
-                pass
-            elapsed = time.monotonic() - drain_started
-            if elapsed > 0.5 and not descendants_killed and any(t.is_alive() for t in threads):
-                try: os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError: pass
-                descendants_killed = True
-            if elapsed > 2.0:
-                break
-        for t in threads:
-            t.join(timeout=1)
-        with self.lock:
-            self.processes.pop(operation_id, None)
-        record["exit_code"] = proc.returncode if proc.returncode is not None and proc.returncode >= 0 else None
-        record["signal"] = -proc.returncode if proc.returncode is not None and proc.returncode < 0 else None
-        record["ended_at"] = now_iso()
-        if truncated:
-            record["status"] = "timed_out"; record["termination_reason"] = "output_truncated"
-        elif record["termination_reason"] == "cancelled" or (cancel_event and cancel_event.is_set()):
-            record["status"] = "cancelled"; record["termination_reason"] = "cancelled"
-        elif record["termination_reason"] == "timeout":
-            record["status"] = "timed_out"
-        elif record["signal"] in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-            record["status"] = "interrupted"; record["termination_reason"] = "signal"
-        elif record["exit_code"] in spec.get("success_exit_codes", [0]):
-            record["status"] = "succeeded"; record["termination_reason"] = "completed"
-        else:
-            record["status"] = "failed"; record["termination_reason"] = "non_zero_exit"
-        record["duration_ms"] = int((time.monotonic() - started_mono) * 1000)
-        # Redact once more across reader-chunk boundaries. A secret marker can
-        # end one 64 KiB chunk while its value starts the next.
-        record["stdout"] = redact(record["stdout"])
-        record["stderr"] = redact(record["stderr"])
-        record["evidence_digest"] = hashlib.sha256((record["stdout"] + "\n" + record["stderr"]).encode()).hexdigest()
-        return record
+                    proc.wait()
+            # A bounded queue can be full when cancellation/output limits stop the
+            # consumer loop. Drain it after process exit so producers can observe
+            # EOF, close both pipe objects, and terminate instead of leaking blocked
+            # daemon threads. Descendants that inherited a pipe are killed with the
+            # original process group after a short grace period.
+            drain_started = time.monotonic()
+            descendants_killed = False
+            while any(t.is_alive() for t in threads) or not chunks.empty():
+                try:
+                    chunks.get(timeout=0.05)
+                except queue.Empty:
+                    pass
+                elapsed = time.monotonic() - drain_started
+                if elapsed > 0.5 and not descendants_killed and any(t.is_alive() for t in threads):
+                    try: os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError: pass
+                    descendants_killed = True
+                if elapsed > 2.0:
+                    break
+            for t in threads:
+                t.join(timeout=1)
+            with self.lock:
+                self.processes.pop(operation_id, None)
+            record["exit_code"] = proc.returncode if proc.returncode is not None and proc.returncode >= 0 else None
+            record["signal"] = -proc.returncode if proc.returncode is not None and proc.returncode < 0 else None
+            record["ended_at"] = now_iso()
+            if truncated:
+                record["status"] = "timed_out"; record["termination_reason"] = "output_truncated"
+            elif record["termination_reason"] == "cancelled" or (cancel_event and cancel_event.is_set()):
+                record["status"] = "cancelled"; record["termination_reason"] = "cancelled"
+            elif record["termination_reason"] == "timeout":
+                record["status"] = "timed_out"
+            elif record["signal"] in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                record["status"] = "interrupted"; record["termination_reason"] = "signal"
+            elif record["exit_code"] in spec.get("success_exit_codes", [0]):
+                record["status"] = "succeeded"; record["termination_reason"] = "completed"
+            else:
+                record["status"] = "failed"; record["termination_reason"] = "non_zero_exit"
+            record["duration_ms"] = int((time.monotonic() - started_mono) * 1000)
+            # Redact once more across reader-chunk boundaries. A secret marker can
+            # end one 64 KiB chunk while its value starts the next.
+            record["stdout"] = redact(record["stdout"])
+            record["stderr"] = redact(record["stderr"])
+            record["evidence_digest"] = hashlib.sha256((record["stdout"] + "\n" + record["stderr"]).encode()).hexdigest()
+            if egress_proxy is not None:
+                egress_proxy.stop()
+                decisions = list(egress_proxy.decisions)
+                record["egress_audit"] = decisions
+                try:
+                    self.store.append_audit("execution_egress_audit", {
+                        "operation_id": operation_id,
+                        "adapter_id": adapter_id_str,
+                        "allowed": sum(1 for d in decisions if d.get("action") == "allow"),
+                        "denied": sum(1 for d in decisions if d.get("action") == "deny"),
+                        "decisions": len(decisions),
+                    })
+                except Exception:
+                    pass
+            return record
+        finally:
+            if egress_proxy is not None:
+                egress_proxy.stop()
 
     def _preflight_gate(self, plan: dict[str, Any], op: dict[str, Any]) -> str | None:
         """Validate fresh read-only facts before a guarded mutation."""
@@ -3915,6 +4400,7 @@ class ExecutionManager:
                 self.cancel_events.pop(op["id"], None)
                 self.threads.pop(op["id"], None)
                 self.privilege_brokers.pop(op["id"], None)
+                self._op_engagements.pop(op["id"], None)
 
 
 def build_undo_plan(store: Store, operation_id: str) -> dict[str, Any]:
@@ -4274,6 +4760,10 @@ class VortexHandler(BaseHTTPRequestHandler):
     # from surviving an in-process sidecar reconfiguration.
     browser_sessions: dict[str, tuple[float, bytes]] = {}
     browser_sessions_lock = threading.Lock()
+    auth_rate_limiter = AuthRateLimiter()
+    _audit_fail_state: dict[str, tuple[float, int]] = {}
+    _audit_fail_lock = threading.Lock()
+    _class_token_lock = threading.Lock()
 
     def setup(self) -> None:
         super().setup()
@@ -4291,14 +4781,134 @@ class VortexHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
         sys.stderr.write("[vortex-sidecar] " + (fmt % args) + "\n")
 
+    def _effective_token(self) -> str | None:
+        server_token = getattr(self.server, "token", None)
+        token = server_token if server_token is not None else self.token
+        if not isinstance(token, str) or len(token) < MIN_SIDECAR_TOKEN_LENGTH:
+            return None
+        return token
+
+    def _is_tls(self) -> bool:
+        return bool(getattr(self.server, "tls_enabled", False) or isinstance(getattr(self, "connection", None), ssl.SSLSocket))
+
+    def _session_store(self) -> tuple[dict[str, tuple[float, bytes]], threading.Lock]:
+        if hasattr(self.server, "browser_sessions") and hasattr(self.server, "browser_sessions_lock"):
+            return self.server.browser_sessions, self.server.browser_sessions_lock
+        return type(self).browser_sessions, type(self).browser_sessions_lock
+
+    def _rate_limiter(self) -> AuthRateLimiter:
+        limiter = getattr(self.server, "auth_rate_limiter", None)
+        if isinstance(limiter, AuthRateLimiter):
+            return limiter
+        return type(self).auth_rate_limiter
+
+    def _token_lock(self) -> threading.Lock:
+        lock = getattr(self.server, "_token_lock", None)
+        if isinstance(lock, type(type(self)._class_token_lock)):
+            return lock
+        return type(self)._class_token_lock
+
+    def _client_ip(self) -> str:
+        addr = getattr(self, "client_address", None)
+        if isinstance(addr, tuple) and addr:
+            return str(addr[0])
+        return "unknown"
+
+    def _credential_supplied(self) -> bool:
+        if self.headers.get("X-Vortex-Token"):
+            return True
+        raw_cookie = "; ".join(self.headers.get_all("Cookie") or [])
+        return bool(re.search(r"(?:^|;)\s*Vortex-Session\s*=", raw_cookie))
+
+    def _audit_auth_event(self, event: str, payload: dict[str, Any]) -> None:
+        store = getattr(self, "store", None)
+        if store is None or not hasattr(store, "append_audit"):
+            return
+        try:
+            store.append_audit(event, payload)
+        except Exception as exc:
+            sys.stderr.write(f"[vortex-sidecar] audit write failed for {event}: {exc}\n")
+
+    def _audit_auth_failure(self, client_ip: str, *, event: str, credential_supplied: bool, count: int) -> None:
+        """Emit throttled auth failure audit events (never raw credentials)."""
+        state = getattr(self.server, "_audit_fail_state", None)
+        lock = getattr(self.server, "_audit_fail_lock", None)
+        if not isinstance(state, dict):
+            state = type(self)._audit_fail_state
+            lock = type(self)._audit_fail_lock
+        now = time.monotonic()
+        should_log = True
+        with lock:
+            if len(state) >= 512:
+                oldest = min(state, key=lambda key: state[key][0])
+                state.pop(oldest, None)
+            last_time, last_count = state.get(client_ip, (0.0, 0))
+            if event != "auth_rate_limited" and now - last_time < 10.0 and count > 1:
+                should_log = False
+            else:
+                state[client_ip] = (now, last_count + 1)
+        if should_log:
+            self._audit_auth_event(event, {
+                "client_ip": client_ip,
+                "method": getattr(self, "command", ""),
+                "path": urllib.parse.urlsplit(getattr(self, "path", "")).path[:200],
+                "credential_supplied": bool(credential_supplied),
+                "failure_count": int(count),
+            })
+
+    def _require_auth(self, *, capability_only: bool = False) -> bool:
+        """Enforce rate limiting + mandatory authentication; writes 401/429 on failure."""
+        client_ip = self._client_ip()
+        limiter = self._rate_limiter()
+        allowed, retry_after = limiter.check(client_ip)
+        if not allowed:
+            self._json(
+                HTTPStatus.TOO_MANY_REQUESTS,
+                {"error": {"code": "rate_limited", "message": "too many failed authentication attempts; retry later"}},
+                {"Retry-After": str(retry_after)},
+            )
+            return False
+        token = self._effective_token()
+        if token is None:
+            self._audit_auth_event("auth_misconfigured", {"client_ip": client_ip, "reason": "missing_or_weak_token"})
+            self._json(HTTPStatus.UNAUTHORIZED, {"error": {"code": "unauthorized", "message": "sidecar capability is not configured"}})
+            return False
+        if self._capability_authorized():
+            limiter.record_success(client_ip)
+            return True
+        if not capability_only and self._browser_session_authorized():
+            return True
+        cred_supplied = self._credential_supplied()
+        locked, retry_after, count = limiter.record_failure(client_ip, credential_supplied=cred_supplied)
+        self._audit_auth_failure(
+            client_ip,
+            event="auth_rate_limited" if locked else "auth_failed",
+            credential_supplied=cred_supplied,
+            count=count,
+        )
+        if locked:
+            self._json(
+                HTTPStatus.TOO_MANY_REQUESTS,
+                {"error": {"code": "rate_limited", "message": "too many failed authentication attempts; retry later"}},
+                {"Retry-After": str(retry_after)},
+            )
+        else:
+            msg = "capability header required" if capability_only else "invalid sidecar capability"
+            self._json(HTTPStatus.UNAUTHORIZED, {"error": {"code": "unauthorized", "message": msg}})
+        return False
+
     def _capability_authorized(self) -> bool:
         """Authenticate only the long-lived sidecar capability header."""
+        token = self._effective_token()
+        if token is None:
+            return False
         supplied = self.headers.get("X-Vortex-Token", "")
-        return bool(self.token and secrets.compare_digest(supplied, self.token))
+        return bool(supplied and secrets.compare_digest(supplied, token))
 
     def _browser_session_id(self) -> str | None:
         """Return the validated browser session id, or None. Never raises."""
-        if not self.token:
+        token = self._effective_token()
+        if token is None:
             return None
         cookie_headers = self.headers.get_all("Cookie") or []
         if len(cookie_headers) != 1:
@@ -4317,9 +4927,9 @@ class VortexHandler(BaseHTTPRequestHandler):
         if not re.fullmatch(r"[0-9a-f]{64}", session_id):
             return None
         now = time.monotonic()
-        fingerprint = hashlib.sha256(self.token.encode("utf-8")).digest()
-        sessions = type(self).browser_sessions
-        with type(self).browser_sessions_lock:
+        fingerprint = hashlib.sha256(token.encode("utf-8")).digest()
+        sessions, lock = self._session_store()
+        with lock:
             entry = sessions.get(session_id)
             if entry is None:
                 return None
@@ -4339,7 +4949,8 @@ class VortexHandler(BaseHTTPRequestHandler):
         cannot be replayed by another: cross-user credentials are rejected even
         though the sidecar serves a single operator.
         """
-        base = hashlib.sha256((self.token or "").encode("utf-8")).hexdigest()
+        token = self._effective_token() or ""
+        base = hashlib.sha256(token.encode("utf-8")).hexdigest()
         if self._capability_authorized():
             return base + ":capability"
         session_id = self._browser_session_id()
@@ -4348,20 +4959,77 @@ class VortexHandler(BaseHTTPRequestHandler):
         return base + ":anonymous"
 
     def _authorized(self) -> bool:
-        if not self.token:
-            return True
+        if self._effective_token() is None:
+            return False
         if self._capability_authorized():
             return True
         return self._browser_session_authorized()
 
+    def _session_cookie_header(self, session_id: str, *, max_age: int = BROWSER_SESSION_TTL_SECONDS) -> str:
+        parts = [
+            f"Vortex-Session={session_id}",
+            "HttpOnly",
+            "SameSite=Strict",
+            "Path=/",
+            f"Max-Age={int(max_age)}",
+        ]
+        if self._is_tls():
+            parts.append("Secure")
+        return "; ".join(parts)
+
+    def _revoke_browser_session(self, session_id: str | None) -> bool:
+        if not session_id:
+            return False
+        sessions, lock = self._session_store()
+        with lock:
+            return sessions.pop(session_id, None) is not None
+
+    def _revoke_all_browser_sessions(self) -> int:
+        sessions, lock = self._session_store()
+        with lock:
+            count = len(sessions)
+            sessions.clear()
+            return count
+
+    def _rotate_token(self, requested: str | None = None) -> tuple[str, int]:
+        new_token = validate_sidecar_token(requested) if requested is not None else generate_sidecar_token()
+        with self._token_lock():
+            old_token = self._effective_token()
+            if secrets.compare_digest(old_token or "", new_token):
+                raise ValueError("new sidecar capability token must differ from the current token")
+            if getattr(self.server, "token", None) is not None:
+                self.server.token = new_token
+            else:
+                type(self).token = new_token
+            revoked = self._revoke_all_browser_sessions()
+            runtime_file = getattr(self.server, "runtime_file", None)
+            if runtime_file is not None:
+                host = str(getattr(self.server, "bind_host", "127.0.0.1"))
+                port = int(getattr(self.server, "bind_port", getattr(self.server, "server_port", 0)))
+                tls = self._is_tls()
+                write_runtime_metadata(
+                    host, port, new_token,
+                    scheme="https" if tls else "http",
+                    tls=tls,
+                    runtime_dir=runtime_file.parent,
+                )
+        self._audit_auth_event("auth_token_rotated", {
+            "client_ip": self._client_ip(),
+            "old_fingerprint": token_fingerprint(old_token),
+            "new_fingerprint": token_fingerprint(new_token),
+            "sessions_revoked": revoked,
+        })
+        return new_token, revoked
+
     def _issue_browser_session(self) -> str:
-        if not self.token:
+        token = self._effective_token()
+        if token is None:
             raise PermissionError("a configured sidecar capability is required")
         now = time.monotonic()
-        fingerprint = hashlib.sha256(self.token.encode("utf-8")).digest()
+        fingerprint = hashlib.sha256(token.encode("utf-8")).digest()
         session_id = secrets.token_hex(32)
-        sessions = type(self).browser_sessions
-        with type(self).browser_sessions_lock:
+        sessions, lock = self._session_store()
+        with lock:
             stale = [
                 key for key, (expiry, issued_for) in sessions.items()
                 if expiry <= now or not secrets.compare_digest(issued_for, fingerprint)
@@ -4435,7 +5103,7 @@ class VortexHandler(BaseHTTPRequestHandler):
         if not origin:
             return True
         if origin == "null":
-            return bool(self.token and self._authorized())
+            return bool(self._effective_token() and self._authorized())
         try:
             parsed = urllib.parse.urlsplit(origin)
         except ValueError:
@@ -4462,7 +5130,7 @@ class VortexHandler(BaseHTTPRequestHandler):
         if not origin:
             return None
         if origin == "null":
-            return "null" if self.token and self._authorized() else None
+            return "null" if self._effective_token() and self._authorized() else None
         return origin if self._browser_context_allowed() else None
 
     def _headers(self, content_type: str = "application/json", script_hashes: tuple[str, ...] = ()) -> None:
@@ -4484,7 +5152,7 @@ class VortexHandler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Cross-Origin-Opener-Policy", "same-origin")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
-        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), usb=(), serial=()")
+        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=()")
         origin = self._cors_origin()
         if origin is not None:
             self.send_header("Access-Control-Allow-Origin", origin)
@@ -4573,21 +5241,35 @@ class VortexHandler(BaseHTTPRequestHandler):
         )
         return {"install": proposal, "planned": True, "auto_install": False, **result}
 
+    def _configured_sidecar_origin(self) -> tuple[str, str, int]:
+        scheme = "https" if self._is_tls() else "http"
+        raw_host = str(getattr(self.server, "bind_host", "127.0.0.1") or "127.0.0.1").strip()
+        if raw_host in ("0.0.0.0", ""):
+            host = "127.0.0.1"
+        elif raw_host == "::":
+            host = "::1"
+        else:
+            host = raw_host
+        port = int(getattr(self.server, "bind_port", getattr(self.server, "server_port", 8765)) or 8765)
+        return scheme, host, port
+
     def _sidecar_url_from_request(self, body: dict[str, Any]) -> str:
+        scheme, bind_host, bind_port = self._configured_sidecar_origin()
         explicit = self._optional_str(body, "sidecar_url")
         if explicit:
             url = explicit.strip()
-            if not url.startswith(("http://", "https://")):
-                raise ValueError("sidecar_url must be an http(s) URL")
             if any(c in url for c in "\x00\n\r"):
                 raise ValueError("sidecar_url contains control characters")
+            parsed = urllib.parse.urlsplit(url)
+            if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None or parsed.password is not None:
+                raise ValueError("sidecar_url must be an http(s) URL without credentials")
+            target_host = parsed.hostname.strip().lower()
+            allowed_host = bind_host.strip("[]").lower()
+            if not _loopback_bind(target_host) and target_host != allowed_host:
+                raise ValueError("sidecar_url must target loopback or the configured sidecar bind host")
             return url if url.endswith("/") else url + "/"
-        host = (self.headers.get("Host") or "127.0.0.1:8765").strip()
-        if not host or any(c in host for c in "/ \n\r\x00"):
-            raise ValueError("invalid Host header")
-        if host.startswith("0.0.0.0"):
-            host = "127.0.0.1" + host[len("0.0.0.0"):]
-        return f"http://{host}/"
+        formatted_host = f"[{bind_host}]" if ":" in bind_host and not bind_host.startswith("[") else bind_host
+        return f"{scheme}://{formatted_host}:{bind_port}/"
 
     @staticmethod
     def _report_format(query: dict[str, list[str]], default: str = "json") -> str:
@@ -4623,8 +5305,8 @@ class VortexHandler(BaseHTTPRequestHandler):
     def do_OPTIONS(self) -> None:
         if not self._guard_request():
             return
-        if not self._authorized():
-            return self._json(HTTPStatus.UNAUTHORIZED, {"error": {"code": "unauthorized", "message": "invalid sidecar capability"}})
+        if not self._require_auth():
+            return
         self.send_response(HTTPStatus.NO_CONTENT); self._headers(); self.send_header("Content-Length", "0"); self.end_headers()
 
     def _ui_index(self) -> Path:
@@ -4670,8 +5352,8 @@ class VortexHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         public_asset = path in {"/", "/index.html"} or path.startswith("/assets/")
-        if not public_asset and not self._authorized():
-            return self._json(HTTPStatus.UNAUTHORIZED, {"error": {"code": "unauthorized", "message": "invalid sidecar capability"}})
+        if not public_asset and not self._require_auth():
+            return
         if path == "/" or path == "/index.html":
             asset = self._ui_index()
         else:
@@ -4732,7 +5414,10 @@ class VortexHandler(BaseHTTPRequestHandler):
                 options = {"mode": self._optional_str(body, "ai_mode"), "conversation_id": self._optional_str(body, "conversation_id"), "evidence": items}
                 if action == "explain":
                     return self._json(200, {"decision": orchestrator.explain(self.store, settings, task, **options)})
-                return self._json(202, {"run": orchestrator.start(self.store, settings, task, **options)})
+                try:
+                    return self._json(202, {"run": orchestrator.start(self.store, settings, task, **options)})
+                except orchestrator.TooManyRunsError as exc:
+                    return self._json(429, {"error": {"code": "too_many_runs", "message": redact(str(exc))}})
             if action == "cancel":
                 return self._json(202, {"cancelled": orchestrator.cancel_run(self._optional_str(body, "run_id"))})
             if action == "session-mode":
@@ -4779,9 +5464,21 @@ class VortexHandler(BaseHTTPRequestHandler):
         if not self._guard_request(): return
         parsed = urllib.parse.urlparse(self.path); path = parsed.path
         public_asset = path in {"/", "/index.html"} or path.startswith("/assets/")
-        if not public_asset and not self._authorized():
-            return self._json(HTTPStatus.UNAUTHORIZED, {"error": {"code": "unauthorized", "message": "invalid sidecar capability"}})
+        if not public_asset and not self._require_auth():
+            return
         try:
+            if path == "/api/auth/status":
+                sessions, lock = self._session_store()
+                now = time.monotonic()
+                with lock:
+                    active_sessions = sum(1 for expiry, _fp in sessions.values() if expiry > now)
+                return self._json(200, {
+                    "authenticated": True,
+                    "auth_method": "capability" if self._capability_authorized() else "session",
+                    "tls": self._is_tls(),
+                    "token_fingerprint": token_fingerprint(self._effective_token()),
+                    "active_sessions": active_sessions,
+                })
             if path == "/api/bootstrap":
                 collect_bootstrap = _load("bootstrap").collect
                 return self._json(200, {"bootstrap": collect_bootstrap()})
@@ -5454,8 +6151,8 @@ class VortexHandler(BaseHTTPRequestHandler):
         # never depend on the caller: fail closed here as well.
         if not self._browser_context_allowed():
             return self._json(HTTPStatus.FORBIDDEN, {"error": {"code": "cross_origin_denied", "message": "cross-origin WebSocket upgrades are not accepted"}})
-        if not self._authorized():
-            return self._json(HTTPStatus.UNAUTHORIZED, {"error": {"code": "unauthorized", "message": "invalid sidecar capability"}})
+        if not self._require_auth():
+            return
         offered = self.headers.get("Sec-WebSocket-Protocol") or ""
         try:
             ticket = remote.subprotocol_ticket(offered, session_id)
@@ -5523,19 +6220,51 @@ class VortexHandler(BaseHTTPRequestHandler):
         if not self._guard_request(): return
         path = urllib.parse.urlparse(self.path).path
         # A short-lived browser cookie can authorize application requests, but
-        # it cannot mint a replacement for itself. Session exchange always
-        # requires the original capability header, preserving fixed expiry.
-        if path == "/api/auth/session":
-            if not self._capability_authorized():
-                return self._json(HTTPStatus.UNAUTHORIZED, {"error": {"code": "unauthorized", "message": "invalid sidecar capability"}})
-        elif not self._authorized():
-            return self._json(HTTPStatus.UNAUTHORIZED, {"error": {"code": "unauthorized", "message": "invalid sidecar capability"}})
+        # it cannot mint a replacement for itself, rotate the capability, or
+        # revoke all sessions. Those operations always require the capability.
+        if path in {"/api/auth/session", "/api/auth/revoke-all", "/api/auth/rotate"}:
+            if not self._require_auth(capability_only=True):
+                return
+        elif not self._require_auth():
+            return
         try:
             body = self._read_json()
             if path == "/api/auth/session":
                 session_id = self._issue_browser_session()
-                cookie = f"Vortex-Session={session_id}; HttpOnly; SameSite=Strict; Path=/; Max-Age=28800"
-                return self._json(200, {"authenticated": True, "expires_in": 28800}, {"Set-Cookie": cookie})
+                cookie = self._session_cookie_header(session_id, max_age=BROWSER_SESSION_TTL_SECONDS)
+                self._audit_auth_event("auth_session_issued", {
+                    "client_ip": self._client_ip(),
+                    "token_fingerprint": token_fingerprint(self._effective_token()),
+                    "tls": self._is_tls(),
+                })
+                return self._json(200, {"authenticated": True, "expires_in": BROWSER_SESSION_TTL_SECONDS}, {"Set-Cookie": cookie})
+            if path == "/api/auth/logout":
+                session_id = self._browser_session_id()
+                revoked = self._revoke_browser_session(session_id)
+                cookie = self._session_cookie_header("", max_age=0)
+                self._audit_auth_event("auth_logout", {
+                    "client_ip": self._client_ip(),
+                    "session_revoked": revoked,
+                })
+                return self._json(200, {"logged_out": True, "session_revoked": revoked}, {"Set-Cookie": cookie})
+            if path == "/api/auth/revoke-all":
+                revoked_count = self._revoke_all_browser_sessions()
+                cookie = self._session_cookie_header("", max_age=0)
+                self._audit_auth_event("auth_sessions_revoked", {
+                    "client_ip": self._client_ip(),
+                    "sessions_revoked": revoked_count,
+                })
+                return self._json(200, {"revoked": True, "sessions_revoked": revoked_count}, {"Set-Cookie": cookie})
+            if path == "/api/auth/rotate":
+                requested = self._optional_str(body, "new_token")
+                new_token, revoked_count = self._rotate_token(requested)
+                cookie = self._session_cookie_header("", max_age=0)
+                return self._json(200, {
+                    "rotated": True,
+                    "new_token": new_token,
+                    "token_fingerprint": token_fingerprint(new_token),
+                    "sessions_revoked": revoked_count,
+                }, {"Set-Cookie": cookie})
             if path == "/api/remote-desktop/probe":
                 report = self.remote.probe(
                     engagement_id=(self._optional_str(body, "engagement_id") or ""),
@@ -6058,10 +6787,18 @@ class VortexHandler(BaseHTTPRequestHandler):
             if path == "/api/secrets":
                 put = _load("secretstore").put
                 slot = self._text(body, "slot")
-                value = self._text(body, "value")
+                value = body.get("value", "")
                 if not slot:
                     raise ValueError("slot is required")
-                return self._json(200, {"secrets": put(slot, value or "")})
+                if value is None:
+                    value = ""
+                if not isinstance(value, str):
+                    raise ValueError("value must be a string")
+                if len(value) > 4096:
+                    raise ValueError("value exceeds maximum length (4096)")
+                if any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in value):
+                    raise ValueError("value must not contain control characters")
+                return self._json(200, {"secrets": put(slot, value)})
             if path == "/api/memory":
                 title = (self._text(body, "title") or "").strip()
                 content = (self._text(body, "body") or self._text(body, "content") or "").strip()
@@ -6329,13 +7066,31 @@ def _loopback_bind(host: str) -> bool:
         return False
 
 
-def validate_bind_security(host: str, token: str | None) -> None:
-    """Fail closed before a sidecar can expose host authority on a network."""
+def validate_bind_security(
+    host: str,
+    token: str | None,
+    *,
+    tls_cert: str | None = None,
+    tls_key: str | None = None,
+    allow_terminated_tls: bool = False,
+) -> None:
+    """Fail closed before a sidecar can expose host authority locally or remotely."""
     if not isinstance(host, str) or not host.strip() or any(char in host for char in "\x00\r\n/\\"):
         raise ValueError("invalid sidecar bind host")
-    if not _loopback_bind(host):
-        if not isinstance(token, str) or len(token) < 32:
-            raise ValueError("non-loopback sidecar binds require a capability token of at least 32 characters")
+    # Phase 1 invariant: sidecar authentication is mandatory even on loopback.
+    validate_sidecar_token(token)
+    has_cert = bool(tls_cert)
+    has_key = bool(tls_key)
+    if has_cert != has_key:
+        raise ValueError("both --tls-cert and --tls-key must be supplied together")
+    if has_cert and has_key:
+        _validate_tls_file(tls_cert, label="TLS certificate", require_private_mode=False)
+        _validate_tls_file(tls_key, label="TLS private key", require_private_mode=True)
+    if not _loopback_bind(host) and not (has_cert and has_key) and not allow_terminated_tls:
+        raise ValueError(
+            "non-loopback sidecar binds require TLS (--tls-cert and --tls-key) "
+            "or explicit --allow-terminated-tls behind a trusted TLS-terminating proxy"
+        )
 
 
 class BoundedThreadingHTTPServer(ThreadingHTTPServer):
@@ -6351,7 +7106,21 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
 
     def __init__(self, *args: Any, max_request_threads: int = 64, **kwargs: Any):
         self._request_slots = threading.BoundedSemaphore(max(1, min(int(max_request_threads), 256)))
+        self.browser_sessions: dict[str, tuple[float, bytes]] = {}
+        self.browser_sessions_lock = threading.Lock()
+        self.auth_rate_limiter = AuthRateLimiter()
+        self._audit_fail_state: dict[str, tuple[float, int]] = {}
+        self._audit_fail_lock = threading.Lock()
+        self._token_lock = threading.Lock()
+        self.token: str | None = None
+        self.tls_enabled: bool = False
+        self.bind_host: str = "127.0.0.1"
+        self.bind_port: int = 0
+        self.runtime_file: Path | None = None
         super().__init__(*args, **kwargs)
+        if isinstance(self.server_address, tuple) and len(self.server_address) >= 2:
+            self.bind_host = str(self.server_address[0])
+            self.bind_port = int(self.server_address[1])
 
     def process_request(self, request: Any, client_address: Any) -> None:
         if not self._request_slots.acquire(blocking=False):
@@ -6370,7 +7139,14 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
             self._request_slots.release()
 
 
-def sidecar_server(host: str, port: int, handler: type[VortexHandler]) -> BoundedThreadingHTTPServer:
+def sidecar_server(
+    host: str,
+    port: int,
+    handler: type[VortexHandler],
+    *,
+    tls_cert: str | None = None,
+    tls_key: str | None = None,
+) -> BoundedThreadingHTTPServer:
     """Create a sidecar server using the socket family required by ``host``.
 
     ``ThreadingHTTPServer`` defaults to AF_INET even though the bind validator
@@ -6378,6 +7154,7 @@ def sidecar_server(host: str, port: int, handler: type[VortexHandler]) -> Bounde
     ``vortex serve --bind-host ::1`` is a real supported loopback deployment
     rather than an address-family error after validation succeeds.
     """
+    tls_context = build_tls_context(tls_cert, tls_key) if (tls_cert and tls_key) else None
     try:
         address = ipaddress.ip_address(host.split("%", 1)[0])
     except ValueError:
@@ -6385,12 +7162,43 @@ def sidecar_server(host: str, port: int, handler: type[VortexHandler]) -> Bounde
     if address is not None and address.version == 6:
         class IPv6BoundedThreadingHTTPServer(BoundedThreadingHTTPServer):
             address_family = socket.AF_INET6
-        return IPv6BoundedThreadingHTTPServer((host, port), handler)
-    return BoundedThreadingHTTPServer((host, port), handler)
+        server: BoundedThreadingHTTPServer = IPv6BoundedThreadingHTTPServer((host, port), handler)
+    else:
+        server = BoundedThreadingHTTPServer((host, port), handler)
+    if tls_context is not None:
+        try:
+            server.socket = tls_context.wrap_socket(server.socket, server_side=True)
+            server.tls_enabled = True
+        except Exception:
+            server.server_close()
+            raise
+    server.bind_host = host
+    server.bind_port = int(server.server_port)
+    return server
 
 
-def serve(host: str = "127.0.0.1", port: int = 8765, token: str | None = None, frame_hosts: list[str] | None = None) -> None:
-    validate_bind_security(host, token)
+def serve(
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    token: str | None = None,
+    frame_hosts: list[str] | None = None,
+    *,
+    tls_cert: str | None = None,
+    tls_key: str | None = None,
+    allow_terminated_tls: bool = False,
+    print_token: bool = False,
+) -> None:
+    auto_generated = token is None
+    if auto_generated:
+        token = generate_sidecar_token()
+    validate_bind_security(
+        host,
+        token,
+        tls_cert=tls_cert,
+        tls_key=tls_key,
+        allow_terminated_tls=allow_terminated_tls,
+    )
+    assert token is not None
     store = Store()
     try:
         from .workspace import Workspace
@@ -6404,7 +7212,7 @@ def serve(host: str = "127.0.0.1", port: int = 8765, token: str | None = None, f
     handler.workspace = Workspace(store)
     handler.executor.workspace = handler.workspace
     handler.frontend = Path(__file__).resolve().parent.parent / "frontend"
-    handler.token = token
+    handler.token = None
     handler.allow_remote_host = not _loopback_bind(host)
     handler.frame_hosts = list(frame_hosts or [])
     server: BoundedThreadingHTTPServer | None = None
@@ -6419,7 +7227,7 @@ def serve(host: str = "127.0.0.1", port: int = 8765, token: str | None = None, f
         except (OSError, sqlite3.Error):
             pass
         try:
-            server = sidecar_server(host, port, handler)
+            server = sidecar_server(host, port, handler, tls_cert=tls_cert, tls_key=tls_key)
         except OSError as exc:
             # Name the address and the way out: a bare "[Errno 98]" strands
             # operators who double-clicked the menu entry while already
@@ -6427,14 +7235,46 @@ def serve(host: str = "127.0.0.1", port: int = 8765, token: str | None = None, f
             hint = (f"cannot serve on {host}:{port}: {exc.strerror or exc}. "
                     "Is another Vortex Terminal already running? Use --bind-port to choose a free port.")
             raise OSError(exc.errno, hint) from exc
+        server.token = token
+        tls_enabled = bool(server.tls_enabled)
+        scheme = "https" if tls_enabled else "http"
 
         def stop_on_term(_signum: int, _frame: Any) -> None:
             raise KeyboardInterrupt
 
         signal.signal(signal.SIGTERM, stop_on_term)
         signal.signal(signal.SIGHUP, stop_on_term)
-        runtime_file = write_runtime_metadata(host, server.server_port, token)
-        print(json.dumps({"backend": "online", "host": host, "port": server.server_port, "version": APP_VERSION}), flush=True)
+        runtime_file = write_runtime_metadata(host, server.server_port, token, scheme=scheme, tls=tls_enabled)
+        server.runtime_file = runtime_file
+        try:
+            store.append_audit("sidecar_started", {
+                "host": host,
+                "port": server.server_port,
+                "scheme": scheme,
+                "tls": tls_enabled,
+                "allow_terminated_tls": bool(allow_terminated_tls),
+                "auto_generated_token": auto_generated,
+                "token_fingerprint": token_fingerprint(token),
+            })
+        except Exception as exc:
+            sys.stderr.write(f"[vortex-sidecar] audit write failed for sidecar_started: {exc}\n")
+        print(json.dumps({
+            "backend": "online",
+            "host": host,
+            "port": server.server_port,
+            "scheme": scheme,
+            "tls": tls_enabled,
+            "auth_required": True,
+            "version": APP_VERSION,
+        }), flush=True)
+        if print_token:
+            sys.stderr.write(f"[vortex-sidecar] capability token: {token}\n")
+            sys.stderr.flush()
+        elif auto_generated and sys.stderr.isatty():
+            sys.stderr.write(
+                f"[vortex-sidecar] generated capability token saved to {runtime_file.parent / RUNTIME_TOKEN_FILE} (0600)\n"
+            )
+            sys.stderr.flush()
         try:
             server.serve_forever()
         except KeyboardInterrupt:
@@ -6452,23 +7292,41 @@ def serve(host: str = "127.0.0.1", port: int = 8765, token: str | None = None, f
             pass
         if server is not None:
             server.server_close()
-        if runtime_file is not None:
-            try:
-                if json.loads(read_owner_text(runtime_file, max_bytes=16 * 1024)).get("pid") == os.getpid():
-                    runtime_file.unlink()
-            except (OSError, ValueError):
-                pass
+        remove_runtime_metadata(runtime_file)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Vortex Terminal local Linux sidecar")
     parser.add_argument("--host", default=os.environ.get("VORTEX_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("VORTEX_PORT", "8765")))
-    parser.add_argument("--token", default=os.environ.get("VORTEX_SIDECAR_TOKEN"))
+    parser.add_argument("--token", default=None, help="Explicit capability token (>=32 chars); prefer --token-stdin or auto-generation")
+    parser.add_argument("--token-stdin", action="store_true", help="Read capability token from stdin (avoids exposing it in /proc/<pid>/environ)")
+    parser.add_argument("--tls-cert", default=None, help="PEM TLS certificate file for HTTPS binds")
+    parser.add_argument("--tls-key", default=None, help="Owner-only PEM TLS private key file for HTTPS binds")
+    parser.add_argument("--allow-terminated-tls", action="store_true", help="Allow non-loopback plain HTTP only behind a trusted TLS-terminating proxy")
+    parser.add_argument("--print-token", action="store_true", help="Print the active capability token to stderr on startup")
     parser.add_argument("--allow-frame-host", action="append", default=[],
                         help="Host that may embed the app in a browser frame (repeatable; '.example.com' suffix matching). Default: nothing may embed the app.")
     args = parser.parse_args()
     try:
-        serve(args.host, args.port, args.token, frame_hosts=args.allow_frame_host or None)
-    except (ValueError, OSError) as exc:
+        if args.token is not None and args.token_stdin:
+            raise ValueError("use either --token or --token-stdin, not both")
+        if args.token_stdin:
+            chosen_token: str | None = read_sidecar_token_from_stdin()
+        elif args.token is not None:
+            chosen_token = args.token
+        else:
+            env_token = os.environ.get("VORTEX_SIDECAR_TOKEN")
+            chosen_token = env_token if env_token is not None else None
+        serve(
+            args.host,
+            args.port,
+            chosen_token,
+            frame_hosts=args.allow_frame_host or None,
+            tls_cert=args.tls_cert,
+            tls_key=args.tls_key,
+            allow_terminated_tls=bool(args.allow_terminated_tls),
+            print_token=bool(args.print_token),
+        )
+    except (ValueError, OSError, PermissionError) as exc:
         parser.error(str(exc))

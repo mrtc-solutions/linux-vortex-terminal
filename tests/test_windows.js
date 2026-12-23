@@ -115,7 +115,7 @@ assert.deepStrictEqual([...fs.readFileSync(iconPng).subarray(0, 8)], [0x89, 0x50
 assert.ok(main.includes("assets', 'icons', 'vortex.png'"), 'Electron BrowserWindow must load the real Vortex icon');
 assert.ok(main.includes('nativeImage'), 'Electron icon is a real nativeImage, not a placeholder');
 assert.ok(main.includes('frame: false'), 'custom title bar must own the frameless Electron window');
-assert.ok(main.includes('registerWindowControls(ipcMain, BrowserWindow)'));
+assert.ok(main.includes('registerWindowControls(ipcMain, BrowserWindow, isTrustedIpcEvent)'));
 assert.ok(main.includes('SIDECAR_BOOT_TIMEOUT_MS'), 'sidecar startup must have a deadline');
 assert.ok(main.includes('SIDECAR_BOOT_OUTPUT_LIMIT'), 'sidecar startup output must be bounded');
 assert.ok(main.includes('setWindowOpenHandler'), 'unexpected popup creation must be denied');
@@ -257,4 +257,39 @@ let changedState = null;
 exposed.vortexWindow.onStateChange(state => { changedState = state; });
 listeners.get('vortex-window-state')(null, { maximized: true, minimizable: true, maximizable: true, closable: true });
 assert.strictEqual(changedState.maximized, true);
-console.log('window control tests: PASS');
+
+// Test bounded loopbackJson helper (request cap, response cap, timeout, loopback-only).
+const http = require('http');
+const { loopbackJson } = require('../desktop/security');
+(async () => {
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/ok') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    } else if (req.url === '/huge') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.write('x'.repeat(2048));
+      res.end();
+    } else if (req.url === '/hang') {
+      // Intentionally never respond.
+    }
+  });
+  await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  try {
+    const ok = await loopbackJson(`${base}/ok`, 'GET', undefined, { headers: { 'X-Vortex-Token': 'abc' } });
+    assert.strictEqual(ok.status, 200);
+    assert.deepStrictEqual(ok.payload, { ok: true });
+
+    await assert.rejects(() => loopbackJson('http://example.com/ok', 'GET'), /loopback/i);
+    await assert.rejects(() => loopbackJson(`${base}/ok`, 'POST', { pad: 'a'.repeat(512) }, { maxRequestBytes: 64 }), /request body exceeds/i);
+    await assert.rejects(() => loopbackJson(`${base}/huge`, 'GET', undefined, { maxResponseBytes: 512 }), /response exceeds/i);
+    await assert.rejects(() => loopbackJson(`${base}/hang`, 'GET', undefined, { timeoutMs: 120 }), /timed out/i);
+  } finally {
+    srv.close();
+  }
+  console.log('window control tests: PASS');
+})().catch(error => {
+  console.error(error);
+  process.exit(1);
+});

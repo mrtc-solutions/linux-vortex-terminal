@@ -207,10 +207,13 @@ def _http_status(url: str, timeout: int = 30) -> int:
         return 0
 
 
-def _http_json(url: str, method: str = "GET", body: dict | None = None, timeout: int = 30) -> tuple[int, dict]:
+def _http_json(url: str, method: str = "GET", body: dict | None = None, timeout: int = 30,
+               *, token: str | None = None) -> tuple[int, dict]:
     data = json.dumps(body or {}).encode() if method == "POST" else None
-    request = urllib.request.Request(url, data=data, method=method,
-                                     headers={"Content-Type": "application/json"} if method == "POST" else {})
+    headers = {"Content-Type": "application/json"} if method == "POST" else {}
+    if token:
+        headers["X-Vortex-Token"] = token
+    request = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return response.status, json.loads(response.read().decode() or "{}")
@@ -222,9 +225,13 @@ def _http_json(url: str, method: str = "GET", body: dict | None = None, timeout:
 
 
 def gate_live_http() -> None:
+    import secrets
+
     tmp = tempfile.TemporaryDirectory()
     try:
+        token = secrets.token_hex(32)
         env = isolated_env(tmp.name)
+        env["VORTEX_SIDECAR_TOKEN"] = token
         proc = subprocess.Popen(
             [sys.executable, "backend/vortex_backend.py", "--host", "127.0.0.1", "--port", "8899"],
             cwd=str(ROOT), env={**os.environ, **env},
@@ -234,7 +241,7 @@ def gate_live_http() -> None:
             ready = False
             for _ in range(100):
                 try:
-                    code, _ = _http_json(base + "/api/health")
+                    code, _ = _http_json(base + "/api/health", token=token)
                     if code == 200:
                         ready = True
                         break
@@ -242,28 +249,30 @@ def gate_live_http() -> None:
                     time.sleep(0.1)
             checks: dict[str, bool] = {"boot": ready}
             if ready:
-                code, payload = _http_json(base + "/api/models")
+                unauth_code, _ = _http_json(base + "/api/health")
+                checks["unauth_rejected"] = unauth_code == 401
+                code, payload = _http_json(base + "/api/models", token=token)
                 checks["models+fuzzy"] = code == 200 and "fuzzy" in payload.get("model", {})
-                code, payload = _http_json(base + "/api/models/gguf")
+                code, payload = _http_json(base + "/api/models/gguf", token=token)
                 checks["gguf"] = code == 200 and payload.get("gguf", {}).get("provider") == "gguf"
-                code, payload = _http_json(base + "/api/assist/coverage")
+                code, payload = _http_json(base + "/api/assist/coverage", token=token)
                 checks["coverage"] = code == 200 and payload.get("coverage", {}).get("count", 0) >= 16
-                code, payload = _http_json(base + "/api/agents/upstream")
+                code, payload = _http_json(base + "/api/agents/upstream", token=token)
                 checks["upstream"] = code == 200 and set(payload.get("upstream", {})) == {"vortex-local"}
-                code, payload = _http_json(base + "/api/assist", "POST", {"function": "health", "request": "x"})
+                code, payload = _http_json(base + "/api/assist", "POST", {"function": "health", "request": "x"}, token=token)
                 checks["assist"] = code == 200 and payload.get("assist", {}).get("function") == "health"
-                code, _ = _http_json(base + "/api/models/gguf/activate", "POST", {"file": "../x.gguf", "role": "fast"})
+                code, _ = _http_json(base + "/api/models/gguf/activate", "POST", {"file": "../x.gguf", "role": "fast"}, token=token)
                 checks["traversal_blocked"] = code == 400
-                code, payload = _http_json(base + "/api/dashboard")
+                code, payload = _http_json(base + "/api/dashboard", token=token)
                 checks["dashboard_hint"] = code == 200 and "ai_hint" in payload.get("dashboard", {})
-                code, payload = _http_json(base + "/api/llamafile")
+                code, payload = _http_json(base + "/api/llamafile", token=token)
                 checks["llamafile"] = code == 200 and payload.get("llamafile", {}).get("provider") == "llamafile"
-                code, _ = _http_json(base + "/api/llamafile/import", "POST", {"path": "../x.gguf"})
+                code, _ = _http_json(base + "/api/llamafile/import", "POST", {"path": "../x.gguf"}, token=token)
                 checks["llamafile_traversal_blocked"] = code in {400, 409}
-                code, payload = _http_json(base + "/api/memory", "POST", {"title": "gate", "body": "gate note", "kind": "knowledge"})
+                code, payload = _http_json(base + "/api/memory", "POST", {"title": "gate", "body": "gate note", "kind": "knowledge"}, token=token)
                 checks["memory_save"] = code == 201 and payload.get("memory", {}).get("title") == "gate"
                 checks["ui_shell"] = _http_status(base + "/") == 200
-                code, payload = _http_json(base + "/api/bootstrap")
+                code, payload = _http_json(base + "/api/bootstrap", token=token)
                 bootstrap = payload.get("bootstrap", {})
                 checks["bootstrap"] = code == 200 and bootstrap.get("schema_version") == 1 and bootstrap.get("profile") in {"low-memory", "standard"} and "checks" in bootstrap
             ok = all(checks.values())

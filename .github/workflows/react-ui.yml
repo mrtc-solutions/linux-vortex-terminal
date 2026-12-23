@@ -14,6 +14,11 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci --ignore-scripts
+      - name: Enable unprivileged user namespaces on Ubuntu 24.04 runners
+        run: |
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
       - run: npx playwright install --with-deps chromium
       - run: npm run typecheck
       - run: npm run build
@@ -33,6 +38,11 @@ jobs:
         with:
           python-version: '3.11'
       - run: npm ci
+      - name: Enable unprivileged user namespaces on Ubuntu 24.04 runners
+        run: |
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
       - run: npx playwright install --with-deps chromium
       - run: sudo apt-get update && sudo apt-get install -y xvfb openbox x11vnc xterm x11-utils x11-xserver-utils xdotool
       - name: Install real CPU inference engine
@@ -43,7 +53,7 @@ jobs:
       - name: Download real test model (not a fixture)
         run: |
           mkdir -p "$RUNNER_TEMP/vortex-model"
-          curl --fail --location --retry 3 'https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories15M-q4_0.gguf' -o "$RUNNER_TEMP/vortex-model/stories15M-q4_0.gguf"
+          curl --fail --location --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 30 --max-time 300 'https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories15M-q4_0.gguf' -o "$RUNNER_TEMP/vortex-model/stories15M-q4_0.gguf"
           echo "VORTEX_REAL_MODEL=$RUNNER_TEMP/vortex-model/stories15M-q4_0.gguf" >> "$GITHUB_ENV"
       - name: All eleven release gates, no skipped checks
         run: xvfb-run -a sh -c 'openbox >/tmp/vortex-openbox.log 2>&1 & python3 scripts/release_gates.py'

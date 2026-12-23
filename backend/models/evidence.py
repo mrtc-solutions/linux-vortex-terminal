@@ -91,6 +91,26 @@ def redact_tree(value: Any) -> Any:
 # evidence block and continue as if it were the operator.
 _MARKER = re.compile(r"[-\u2010-\u2015\u2212]{2,}(\s*(?:END|EVIDENCE)\b)", re.I)
 _TASK_LINE = re.compile(r"^(\s*)(TASK)(\s*:)", re.I | re.M)
+_CHAT_TOKEN = re.compile(r"<\|(im_start|im_end|system|assistant|user)\|>", re.I)
+_XML_DELIM = re.compile(r"<(/?)(system|evidence|tool_output)>", re.I)
+
+
+def _prompt_guard():
+    try:
+        from . import prompt_guard
+    except ImportError:
+        from models import prompt_guard  # type: ignore
+    return prompt_guard
+
+
+def _sanitize_untrusted(text: str, *, multiline: bool = True) -> tuple[str, list[str]]:
+    guard = _prompt_guard()
+    hits = guard.detect_prompt_injection(text)
+    cleaned = guard.strip_unsafe_chars(text, multiline=multiline)
+    cleaned = _CHAT_TOKEN.sub(r"< |\1| >", cleaned)
+    cleaned = _XML_DELIM.sub(r"< \1\2 >", cleaned)
+    cleaned = _TASK_LINE.sub(r"\1[\2]\3", _MARKER.sub(r"=\1", cleaned))
+    return cleaned, hits
 
 
 def _sha(value: Any) -> str:
@@ -129,15 +149,24 @@ def build_packet(task: str, items: list[dict[str, Any]], *, task_type: str = "ge
     share = max(300, budget_bytes // max(1, len(kept)))
     evidence = []
     for number, item in enumerate(kept, 1):
-        full = _TASK_LINE.sub(r"\1[\2]\3", _MARKER.sub(r"=\1", _redact(str(item["content"])).strip()))
+        redacted_raw = _redact(str(item["content"]))
+        full, hits = _sanitize_untrusted(redacted_raw, multiline=True)
+        safe_source, source_hits = _sanitize_untrusted(_redact(str(item.get("source") or "operator")), multiline=False)
+        item_hits = list(dict.fromkeys(hits + source_hits))
         content = full if text_size(full) <= share else _head(full, share * 2 // 3) + "\n[... truncated ...]\n" + _tail(full, share // 3)
-        evidence.append({
+        entry: dict[str, Any] = {
             "id": f"E{number}", "kind": str(item.get("kind") or "text")[:40],
-            "source": " ".join(_redact(str(item.get("source") or "operator")).split())[:200],
+            "source": " ".join(safe_source.split())[:200],
             "observed_at": item.get("observed_at"), "content": content,
             "sha256": hashlib.sha256(full.encode()).hexdigest(), "truncated": content != full,
-        })
-    question = _redact(str(task)).strip()
+        }
+        if item_hits:
+            entry["injection_signals"] = item_hits
+        evidence.append(entry)
+    question, task_hits = _sanitize_untrusted(_redact(str(task)), multiline=True)
+    all_signals = list(dict.fromkeys(
+        task_hits + [sig for entry in evidence for sig in entry.get("injection_signals") or []]
+    ))
     packet = {
         "schema": PACKET_SCHEMA, "task": _head(question, MAX_TASK_BYTES), "task_truncated": text_size(question) > MAX_TASK_BYTES, "task_type": task_type,
         "evidence": evidence, "omitted_items": omitted,
@@ -145,6 +174,8 @@ def build_packet(task: str, items: list[dict[str, Any]], *, task_type: str = "ge
                         "Never claim to have run a command.", "Cite evidence by id."],
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
+    if all_signals:
+        packet["prompt_injection_signals"] = all_signals
     packet["digest"] = _sha({key: packet[key] for key in ("task", "task_type", "evidence")})
     return packet
 
@@ -237,8 +268,8 @@ def repetition_ratio(text: str) -> float:
 
 
 def _fraction(value: Any) -> bool:
-    """0 to 1. Compares without ``float()``, which fails on a huge integer."""
-    return bool(0 <= value <= 1)
+    """0 to 1. Rejects booleans and compares without ``float()`` (huge ints)."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and bool(0 <= value <= 1)
 
 
 def _strings(value: Any) -> Iterator[str]:

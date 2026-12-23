@@ -38,7 +38,7 @@ class HostScanUnitTests(unittest.TestCase):
         self.assertEqual(match["status"], "ok")
         self.assertTrue(match["needs_engagement"])
         self.assertEqual(match["network_class"], "outbound-read")
-        self.assertEqual(match["adapter_id"], "linux.host.tool")
+        self.assertEqual(match["adapter_id"], "security.wpscan.audit")
 
     def test_denylist_and_missing(self):
         denied = hostscan.match_request("run rm -rf /tmp", {"rm": "/bin/rm"})

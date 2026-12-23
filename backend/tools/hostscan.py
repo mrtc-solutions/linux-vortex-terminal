@@ -126,25 +126,34 @@ KALI_CATALOG: dict[str, dict[str, Any]] = {
 }
 
 # Never planned from natural language. Use the PTY for these.
+# Includes destructive, privilege-escalation, system-admin, and wrapper
+# binaries that could otherwise execute arbitrary commands indirectly.
 DENYLIST = {
-    "rm", "rmdir", "dd", "mkfs", "mkfs.ext4", "mkfs.xfs", "mkfs.btrfs", "wipefs",
-    "shred", "reboot", "poweroff", "halt", "shutdown", "kexec", "chown", "chmod",
-    "useradd", "userdel", "passwd", "su", "sudo", "doas", "pkexec",
-    "iptables-restore", "ip6tables-restore", "nft",
+    "rm", "rmdir", "unlink", "truncate", "dd", "mkfs", "mkfs.ext4", "mkfs.xfs",
+    "mkfs.btrfs", "mkswap", "wipefs", "shred", "reboot", "poweroff", "halt",
+    "shutdown", "kexec", "chown", "chmod", "useradd", "userdel", "usermod",
+    "groupadd", "groupdel", "passwd", "chpasswd", "visudo", "su", "sudo", "doas",
+    "pkexec", "iptables-restore", "ip6tables-restore", "nft", "crontab", "at",
+    "systemctl", "mount", "umount", "fdisk", "parted", "sfdisk", "rmmod",
+    "insmod", "modprobe", "sysctl", "kill", "pkill", "killall",
+    "env", "xargs", "find", "nice", "ionice", "nohup", "setsid", "timeout",
+    "stdbuf", "watch", "script", "taskset", "chroot", "nsenter", "unshare",
+    "setpriv",
 }
 
 INTERPRETERS = {
     "python", "python2", "python3", "pypy3", "bash", "sh", "dash", "zsh", "ksh",
-    "fish", "perl", "ruby", "node", "nodejs", "lua", "php", "pwsh", "powershell",
-    "busybox", "expect", "tclsh", "awk", "gawk", "mawk",
+    "fish", "perl", "ruby", "node", "nodejs", "deno", "bun", "lua", "php", "pwsh",
+    "powershell", "busybox", "expect", "tclsh", "awk", "gawk", "mawk", "elixir",
+    "erl", "julia", "rscript", "octave", "scala", "groovy", "jshell",
 }
 
 INTERPRETER_CODE_FLAGS = {"-c", "-e", "--eval", "-m", "--command"}
 
-# Bare "help"/"version" are deliberately excluded: most tools treat them as an
-# operand (nmap would resolve "help" as a target), so only dashed flags earn
-# the help-only local label.
-HELP_FLAGS = {"-h", "--help", "-V", "--version", "-v"}
+# Only unambiguous long-form version/help flags qualify as help-only. Short
+# flags like -v (verbose scan/request) and -h (host in database/network tools)
+# and bare invocations are NOT universally safe or side-effect-free.
+HELP_FLAGS = {"--help", "--version"}
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,80}$")
 _CACHE: dict[str, Any] = {"at": 0.0, "result": None}
@@ -259,6 +268,13 @@ def scan_host_tools(*, persist: bool = True, use_cache: bool = True) -> dict[str
         from adapter_registry import TOOL_CATALOG
     except ImportError:
         from backend.adapter_registry import TOOL_CATALOG
+    try:
+        from .host_adapters import adapter_id_for, has_typed_adapter
+    except ImportError:
+        try:
+            from tools.host_adapters import adapter_id_for, has_typed_adapter  # type: ignore
+        except ImportError:
+            from backend.tools.host_adapters import adapter_id_for, has_typed_adapter  # type: ignore
     dirs = safe_path_dirs()
     found = list_path_executables(dirs)
     previous = set(str(x) for x in (load_snapshot().get("names") or []) if isinstance(x, str))
@@ -270,6 +286,7 @@ def scan_host_tools(*, persist: bool = True, use_cache: bool = True) -> dict[str
         is_new = bool(previous) and name not in previous
         if is_new:
             new_names.append(name)
+        typed = has_typed_adapter(name)
         tools.append({
             "name": name,
             "binary": path,
@@ -286,6 +303,12 @@ def scan_host_tools(*, persist: bool = True, use_cache: bool = True) -> dict[str
             "new_since_last_scan": is_new,
             "in_builtin_catalog": in_builtin,
             "kali_known": name in KALI_CATALOG,
+            # Discovery NEVER grants execution permission.
+            "discovered": True,
+            "execution_permitted": False,
+            "typed_adapter_available": typed,
+            "adapter_id": adapter_id_for(name) if typed else None,
+            "schema_validation_required": True,
         })
     kali_installed = [t for t in tools if t["kali_known"]]
     kali_absent = sorted(name for name in KALI_CATALOG if name not in found)
@@ -329,6 +352,8 @@ def _longest_tool_mention(text: str, names: set[str]) -> str | None:
 
 def parse_host_argv(request: str, tool: str) -> list[str] | None:
     """Build typed argv from a natural-language request. None = cannot parse."""
+    if not isinstance(request, str) or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in request):
+        return None
     try:
         tokens = shlex.split(request)
     except ValueError:
@@ -343,6 +368,8 @@ def parse_host_argv(request: str, tool: str) -> list[str] | None:
         argv = [tool]
     if any("\x00" in arg for arg in argv):
         return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7f for arg in argv for ch in arg):
+        return None
     if any(token in arg for arg in argv for token in (";", "&&", "||", "|", ">", "<", "`", "$(")):
         return None
     if len(argv) > 24 or any(len(arg) > 400 for arg in argv):
@@ -350,10 +377,25 @@ def parse_host_argv(request: str, tool: str) -> list[str] | None:
     return argv
 
 
-def match_request(request: str, installed: dict[str, str] | None = None) -> dict[str, Any] | None:
-    """Return a host-tool plan proposal, or None if this request is not a host-tool ask.
+def _load_host_adapters():
+    try:
+        from .host_adapters import validate_and_build_host_adapter
+        return validate_and_build_host_adapter
+    except ImportError:
+        try:
+            from tools.host_adapters import validate_and_build_host_adapter  # type: ignore
+            return validate_and_build_host_adapter
+        except ImportError:
+            from backend.tools.host_adapters import validate_and_build_host_adapter  # type: ignore
+            return validate_and_build_host_adapter
 
-    Callers must still honour ``host_tool_access``, Guardian, and engagement.
+
+def match_request(request: str, installed: dict[str, str] | None = None, *, cwd: Path | None = None) -> dict[str, Any] | None:
+    """Return a typed host-tool plan proposal, or None if not a host-tool ask.
+
+    Discovery never grants execution permission. Non-help invocations must
+    pass a dedicated typed adapter schema in ``host_adapters.py``; generic
+    unvalidated ``linux.host.tool`` execution is disabled.
     """
     text = (request or "").strip()
     if not text or len(text) > 8000:
@@ -364,27 +406,21 @@ def match_request(request: str, installed: dict[str, str] | None = None) -> dict
     if not tool:
         return None
     lower = text.lower()
-    # Require an explicit run/use/invoke cue or the tool as the first token so
-    # "check my nmap notes file" does not become an nmap scan. Bare tool names
-    # ("wpscan", "lynis") are accepted.
+    # Require either the tool as the first token OR an explicit run/use/launch/
+    # invoke/execute cue for ALL tools (including KALI_CATALOG), so prose like
+    # "check my nmap notes" never triggers execution.
     try:
         first = shlex.split(text)[0]
     except (ValueError, IndexError):
-        # Unbalanced quotes (or other unparseable shell text) must degrade to
-        # the clarified verdict below, never raise out of request matching.
         first = ""
     explicit = bool(re.search(rf"\b(?:run|use|launch|invoke|exec(?:ute)?)\s+{re.escape(tool)}\b", lower))
-    if first.lower() != tool.lower() and not explicit and tool.lower() not in {t.lower() for t in KALI_CATALOG}:
-        # Discovered (non-catalog) tools need an explicit run cue or exact name.
-        if not re.search(rf"\b{re.escape(tool)}\b", lower):
-            return None
-        if not explicit and first.lower() != tool.lower():
-            return None
+    if first.lower() != tool.lower() and not explicit:
+        return None
     if tool in DENYLIST or Path(tool).name in DENYLIST:
         return {
             "name": tool,
             "status": "rejected",
-            "reason": f"{tool} is not planned from natural language. Use a PTY session for operator-controlled destructive or privilege tools.",
+            "reason": f"{tool} is not planned from natural language. Use a PTY session for operator-controlled destructive, wrapper, or privilege tools.",
         }
     if tool not in found:
         return {
@@ -402,41 +438,62 @@ def match_request(request: str, installed: dict[str, str] | None = None) -> dict
         }
     info = classify(tool)
     extra = argv[1:]
-    help_only = (not extra) or (len(extra) == 1 and extra[0] in HELP_FLAGS)
+    help_only = len(extra) == 1 and extra[0] in HELP_FLAGS
     if tool in INTERPRETERS and extra and any(flag in extra for flag in INTERPRETER_CODE_FLAGS):
         return {
             "name": tool,
             "status": "clarified",
             "reason": "Vortex Terminal will not pass arbitrary code to interpreters from a natural-language plan. Use the PTY terminal for interactive interpreters.",
         }
-    if tool in INTERPRETERS and extra and not help_only:
+    if tool in INTERPRETERS and not help_only:
         return {
             "name": tool,
             "status": "clarified",
             "reason": "Interpreter binaries are limited to --help/--version through the planner. Use the PTY for an interactive session.",
         }
-    network = "no-network" if help_only else info.get("network") or "unknown"
-    if network == "unknown":
-        network = "outbound-read"
-    risk = "low" if help_only else (info.get("risk") or "high")
-    adapter = "linux.host.help" if help_only else "linux.host.tool"
+    if help_only:
+        return {
+            "name": tool,
+            "status": "ok",
+            "argv": argv,
+            "path": found[tool],
+            "family": info.get("family"),
+            "role": info.get("role"),
+            "license": info.get("license"),
+            "source": info.get("source"),
+            "risk": "low",
+            "network_class": "no-network",
+            "adapter_id": "linux.host.help",
+            "needs_engagement": False,
+            "help_only": True,
+            "targets": [],
+            "schema_validated": True,
+            "explanation": f"Probe {tool} {extra[0]} only; no target is contacted.",
+        }
+    validate = _load_host_adapters()
+    validated = validate(tool, extra, cwd=cwd)
+    if not validated.get("ok"):
+        return {
+            "name": tool,
+            "status": "clarified",
+            "reason": str(validated.get("reason") or f"Arguments for {tool} failed typed adapter schema validation."),
+        }
+    network = str(validated["network_class"])
     return {
         "name": tool,
         "status": "ok",
-        "argv": argv,
+        "argv": list(validated["argv"]),
         "path": found[tool],
-        "family": info.get("family"),
+        "family": validated.get("family") or info.get("family"),
         "role": info.get("role"),
         "license": info.get("license"),
         "source": info.get("source"),
-        "risk": risk,
+        "risk": str(validated["risk"]),
         "network_class": network,
-        "adapter_id": adapter,
-        "needs_engagement": (not help_only) and network not in {"no-network", "loopback-only"},
-        "help_only": help_only,
-        "explanation": (
-            f"Probe {tool} help/version only; no target is contacted."
-            if help_only
-            else f"Run the discovered host tool {tool} with typed argv. Guardian still authorizes execution."
-        ),
+        "adapter_id": str(validated["adapter_id"]),
+        "needs_engagement": bool(validated["requires_engagement"]),
+        "help_only": False,
+        "targets": list(validated.get("targets") or []),
+        "schema_validated": True,
+        "explanation": str(validated["explanation"]),
     }

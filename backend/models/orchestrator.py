@@ -41,9 +41,15 @@ MODE_HELP = {
     "council": "A primary and an independent reviewer see the same original evidence, one after the other. Vortex compares them against the evidence and never counts votes. Slowest.",
 }
 KEEP_RUNS = 500
+MAX_ACTIVE_RUNS = 4
 _ACTIVE: dict[str, dict[str, Any]] = {}
+_PENDING_STARTS = 0
 _LOCK = threading.Lock()
 _ID_RE = re.compile(r"^[0-9a-f]{32}$")
+
+
+class TooManyRunsError(RuntimeError):
+    """Raised when the local AI orchestrator run limit is reached."""
 
 _ROLE_PROMPT = {
     "general": "You answer questions for a Linux operator. Be accurate and brief.",
@@ -595,18 +601,23 @@ def orchestrate(store: Any, settings: dict[str, Any], request: str, *, mode: str
             decision = {**decision, "reason": f"{decision['reason']} {task['reason']}."}
         run.row.update({"mode": chosen, "mode_reason": decision["reason"], "task_type": task["task_type"]})
         run.event("mode_selected", decision["reason"], mode=chosen, requested=requested, requested_by=origin, task_type=task["task_type"])
+        packet_task = request
         if chosen != "fast" and not items and task["task_type"] in FINDINGS_CAPABILITIES:
-            # The operator's own words are the only evidence there is.
+            # Put the operator's own words in E1 only instead of doubling them in TASK and E1.
             items = [{"kind": "operator_statement", "source": "operator message", "content": request}]
+            packet_task = f"Analyse the operator statement in E1 for {task['task_type'].replace('_', ' ')}."
         output_tokens = int(settings.get("local_ai_max_output_tokens") or 384)
         room = int(settings.get("local_ai_context_tokens") or 2048) - output_tokens - 520  # system prompt and framing
-        packet = ev.build_packet(request, items, task_type=task["task_type"], budget_bytes=max(600, room * 3 - min(ev.text_size(request), ev.MAX_TASK_BYTES)))
+        packet = ev.build_packet(packet_task, items, task_type=task["task_type"], budget_bytes=max(600, room * 3 - min(ev.text_size(packet_task), ev.MAX_TASK_BYTES)))
         run.row["packet_digest"] = packet["digest"]
         history = _recent(history, room * 3 - ev.text_size(packet["task"]))
         if packet["omitted_items"]:
             run.event("evidence_omitted", f"{packet['omitted_items']} evidence item(s) beyond the first {ev.MAX_ITEMS} were left out.")
         if packet["task_truncated"]:
             run.event("question_truncated", "The question is too long for the context; the models see only its beginning.")
+        if packet.get("prompt_injection_signals"):
+            run.event("prompt_injection_detected", "Untrusted input matched prompt-injection pattern(s); delimiters were neutralised and content remains data-only.",
+                      signals=list(packet["prompt_injection_signals"]))
         cut = [item["id"] for item in packet["evidence"] if item["truncated"]]
         run.event("packet_built", f"Evidence packet {packet['digest'][:12]} with {len(packet['evidence'])} item(s)" + (f"; {', '.join(cut)} truncated to fit the context" if cut else "") + ".",
                   evidence=[{key: item[key] for key in ("id", "kind", "source", "sha256", "truncated")} for item in packet["evidence"]])
@@ -618,6 +629,9 @@ def orchestrate(store: Any, settings: dict[str, Any], request: str, *, mode: str
             schema = ev.ADVISORY_SCHEMA if output == "advisory" else None
             result = _fast(run, settings, live["models"], packet, schema, history)
         result["packet"] = {"digest": packet["digest"], "evidence": [{key: item[key] for key in ("id", "kind", "source", "sha256", "truncated")} for item in packet["evidence"]]}
+        if packet.get("prompt_injection_signals"):
+            result["packet"]["prompt_injection_signals"] = list(packet["prompt_injection_signals"])
+            result.setdefault("notes", []).append("Untrusted input contained prompt-injection marker(s): " + ", ".join(packet["prompt_injection_signals"]) + ".")
         if packet["task_truncated"]:
             result.setdefault("notes", []).append("The question was too long; only its beginning was used.")
         if packet["omitted_items"]:
@@ -633,16 +647,36 @@ def orchestrate(store: Any, settings: dict[str, Any], request: str, *, mode: str
 
 def start(store: Any, settings: dict[str, Any], request: str, **options: Any) -> dict[str, Any]:
     """Run in the background; callers poll ``get_run`` for the timeline."""
+    global _PENDING_STARTS
     resolve_requested(store, settings, options.get("mode"), options.get("conversation_id"))
     run_id = secrets.token_hex(16)
+    with _LOCK:
+        if len(_ACTIVE) + _PENDING_STARTS >= MAX_ACTIVE_RUNS:
+            raise TooManyRunsError(f"Too many local AI runs are already active (limit {MAX_ACTIVE_RUNS}). Wait for one to finish or cancel it.")
+        _PENDING_STARTS += 1
 
     def work() -> None:
+        global _PENDING_STARTS
+        released_pending = False
         try:
+            with _LOCK:
+                if not released_pending:
+                    _PENDING_STARTS = max(0, _PENDING_STARTS - 1)
+                    released_pending = True
             orchestrate(store, settings, request, run_id=run_id, **options)
         except Exception:  # already recorded on the run
             pass
+        finally:
+            if not released_pending:
+                with _LOCK:
+                    _PENDING_STARTS = max(0, _PENDING_STARTS - 1)
 
-    threading.Thread(target=work, name="vortex-local-ai", daemon=True).start()
+    try:
+        threading.Thread(target=work, name="vortex-local-ai", daemon=True).start()
+    except Exception:
+        with _LOCK:
+            _PENDING_STARTS = max(0, _PENDING_STARTS - 1)
+        raise
     for _ in range(100):
         found = get_run(store, run_id)
         if found:
@@ -665,7 +699,7 @@ def to_advisory(run: dict[str, Any], phase: str, operation: dict[str, Any] | Non
     if recorded and claimed and claimed != recorded:
         result = {**result, "notes": [*(result.get("notes") or []), f"The model described the result as {claimed}, but Vortex recorded {recorded}."]}
         run = {**run, "result": result}
-        claimed = recorded if claimed == "observed-success" else claimed
+        claimed = recorded
     synthesis = {
         "state": "responded" if answered else "unavailable",
         "fact_summary": advisory.get("fact_summary") or findings.get("summary") or (result.get("answer") or "")[:600],
@@ -694,10 +728,14 @@ def to_advisory(run: dict[str, Any], phase: str, operation: dict[str, Any] | Non
 
 def summary(run: dict[str, Any]) -> dict[str, Any]:
     result = run.get("result") or {}
-    return {"run_id": run["id"], "state": run["state"], "requested_mode": run["requested_mode"], "mode": run["mode"], "reason": run["mode_reason"],
+    packet = result.get("packet") or {}
+    data = {"run_id": run["id"], "state": run["state"], "requested_mode": run["requested_mode"], "mode": run["mode"], "reason": run["mode_reason"],
             "task_type": run["task_type"], "models": [{"role": item["role"], "model": item["model"], "latency_ms": item["metrics"]["wall_ms"]} for item in result.get("participants") or []],
             "fallbacks": run.get("fallbacks") or [], "notes": result.get("notes") or [], "message": result.get("message"),
             "review_completed": result.get("review_completed"), "elapsed_ms": run.get("elapsed_ms")}
+    if packet.get("prompt_injection_signals"):
+        data["prompt_injection_signals"] = list(packet["prompt_injection_signals"])
+    return data
 
 
 def _can_serve(store: Any, request: str, evidence_count: int = 0) -> bool:

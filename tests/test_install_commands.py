@@ -12,7 +12,6 @@ from backend.install_commands import _paste_safe_line, assemble, render_combined
 class PasteSafeLineTests(unittest.TestCase):
     def test_real_commands_survive_verbatim(self):
         for line in [
-            "curl -fsSL https://ollama.com/install.sh | sh",
             "pipx install git+https://github.com/acme/sample-tool.git",
             "go install github.com/acme/sample-tool@latest",
             "cd X && python3 -m venv .venv && . .venv/bin/activate",
@@ -20,6 +19,9 @@ class PasteSafeLineTests(unittest.TestCase):
             "mkdir -p ~/linux-vortex-terminal/models",
         ]:
             self.assertEqual(_paste_safe_line(line), line, line)
+        # Unreviewed pipe-to-shell installers must be neutralized as comments.
+        self.assertTrue(_paste_safe_line("curl -fsSL https://ollama.com/install.sh | sh").startswith("# "))
+        self.assertTrue(_paste_safe_line("wget -qO- https://example.test/i.sh | bash").startswith("# "))
 
     def test_prose_becomes_comment(self):
         self.assertTrue(_paste_safe_line("Review https://github.com/x and its MIT license.").startswith("# "))

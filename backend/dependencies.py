@@ -576,7 +576,8 @@ def inventory() -> dict[str, Any]:
             "license": (agent.get("configuration") or {}).get("license"),
         })
 
-    docker = isolation_status()
+    isolation = isolation_status()
+    docker = isolation.get("container_runtime") or isolation
     items.append({
         "id": "runtime:docker",
         "kind": "runtime",

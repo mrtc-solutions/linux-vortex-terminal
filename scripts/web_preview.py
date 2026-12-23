@@ -26,7 +26,25 @@ sys.path.insert(0, str(ROOT / "backend"))
 os.environ.setdefault("VORTEX_RUNTIME", "WEB_CLOUD")
 os.environ.setdefault("VORTEX_CONFIG_DIR", "/tmp/vortex-web-preview")
 
-from webapi import handle_request  # noqa: E402
+from webapi import MAX_BODY_BYTES, handle_request  # noqa: E402
+
+
+def _security_headers(handler: BaseHTTPRequestHandler, *, html: bool = False) -> None:
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    handler.send_header("X-Frame-Options", "DENY")
+    handler.send_header("Referrer-Policy", "no-referrer")
+    handler.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
+    handler.send_header("Cross-Origin-Opener-Policy", "same-origin")
+    handler.send_header("Cross-Origin-Resource-Policy", "same-origin")
+    handler.send_header("X-Vortex-Runtime", "WEB_CLOUD")
+    if html:
+        handler.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+            "script-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; "
+            "base-uri 'self'; frame-ancestors 'none'; form-action 'self'",
+        )
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -39,16 +57,28 @@ class Handler(BaseHTTPRequestHandler):
                 length = int(self.headers.get("content-length") or 0)
             except ValueError:
                 length = 0
-            if length:
-                body = self.rfile.read(min(length, 128 * 1024))
+            if length > MAX_BODY_BYTES:
+                data = json.dumps({"error": {"code": "payload_too_large", "message": "Request body exceeds maximum size."}}).encode("utf-8")
+                self.send_response(413)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                _security_headers(self)
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            if length > 0:
+                body = self.rfile.read(length)
         client = self.client_address[0] if self.client_address else ""
-        status, payload = handle_request(method, self.path, body, client)
+        route_path = (self.path or "/").split("?", 1)[0]
+        try:
+            status, payload = handle_request(method, route_path, body, client)
+        except Exception:
+            status, payload = 500, {"error": {"code": "internal", "message": "The Vortex web preview hit an unexpected error."}}
         data = json.dumps(payload).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Vortex-Runtime", "WEB_CLOUD")
+        _security_headers(self)
         self.end_headers()
         self.wfile.write(data)
 
@@ -61,6 +91,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(503)
             self.send_header("Content-Type", "text/plain")
             self.send_header("Content-Length", str(len(message)))
+            _security_headers(self)
             self.end_headers()
             self.wfile.write(message)
             return
@@ -68,6 +99,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
+        _security_headers(self, html=True)
         self.end_headers()
         self.wfile.write(data)
 
