@@ -154,7 +154,7 @@ class Run:
             "conversation_id": conversation_id, "task_id": task_id, "requested_mode": requested,
             "mode": None, "mode_reason": None, "task_type": None, "state": "running", "packet_digest": None}
         # The request itself is not stored, only its digest.
-        self.detail: dict[str, Any] = {"request_sha256": hashlib.sha256(request.encode()).hexdigest(),
+        self.detail: dict[str, Any] = {"request_sha256": hashlib.sha256(request.encode("utf-8", "replace")).hexdigest(),
                                        "timeline": [], "fallbacks": [], "result": None, "owner": _identity()}
         registry.ensure_schema(store)
         with _LOCK:
@@ -162,7 +162,15 @@ class Run:
             if self.id in _ACTIVE or get_run(store, self.id):
                 raise ValueError("this local AI run id is already in use")
             _ACTIVE[self.id] = {"cancel": self.cancel, "run": self}
-        self.save()
+        try:
+            self.save()
+        except Exception:
+            self._release()
+            raise
+
+    def _release(self) -> None:
+        with _LOCK:
+            _ACTIVE.pop(self.id, None)
 
     def save(self) -> None:
         with self.store.lock, self.store.connect() as db:
@@ -190,9 +198,10 @@ class Run:
     def finish(self, state: str, result: dict[str, Any]) -> dict[str, Any]:
         self.row.update({"state": state, "ended_at": registry.now_iso()})
         self.detail["result"] = result
-        self.event("finished", result.get("message") or f"Run finished: {state}.", state=state)
-        with _LOCK:
-            _ACTIVE.pop(self.id, None)
+        try:
+            self.event("finished", result.get("message") or f"Run finished: {state}.", state=state)
+        finally:  # a locked database must not leave the run active for ever
+            self._release()
         with self.store.lock, self.store.connect() as db:
             old = [row["id"] for row in db.execute("SELECT id FROM local_inference_runs WHERE state!='running' ORDER BY started_at DESC LIMIT -1 OFFSET ?", (KEEP_RUNS,))]
             for run_id in old:
@@ -301,11 +310,12 @@ def _participate(run: Run, settings: dict[str, Any], model: dict[str, Any], role
                   role=role, model=model["name"], attempt=attempt)
         extra = [{"role": "user", "content": f"Your previous reply was rejected: {problems}. Reply again, shorter, and fix this."}] if problems else []
         try:
-            reply = runtime.infer(run.store, settings, model, messages + extra, schema=schema, timeout=limit, cancel=run.cancel)
+            reply = runtime.infer(run.store, settings, model, messages + extra, schema=schema, timeout=limit, deadline=deadline, cancel=run.cancel)
         except OllamaError as exc:
             run.step(role, model, exc.kind, attempt, error=exc.detail)
             run.event("inference_failed", f"{model['name']} could not answer: {exc.detail}", role=role, model=model["name"], error_kind=exc.kind)
-            fuzzy.record_latency(f"local:{model['name']}", None, False)
+            if exc.kind not in {"cancelled", "busy"}:  # not this model's fault
+                fuzzy.record_latency(f"local:{model['name']}", None, False)
             raise _Failed(exc.kind, exc.detail) from exc
         checked = ev.validate_reply(reply["text"], packet, schema=schema, done_reason=reply["done_reason"])
         run.step(role, model, "accepted" if checked["ok"] else "rejected", attempt, reply=reply, validation=checked)

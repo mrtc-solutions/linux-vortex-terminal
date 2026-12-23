@@ -19,6 +19,15 @@
   status check dropped the review, a reopened conversation did not restore it,
   and a late review could appear in another conversation. The terminal now shows
   that a review is running, and reports one that it cannot read.
+- Second audit: deeply nested or oversized replies and invalid Unicode are
+  rejected instead of raising an error; evidence cannot imitate packet markers in
+  the middle of a line or a task line; more destructive command forms are
+  flagged; waiting for another model no longer counts as a model's time limit or
+  lowers its score; a locked database no longer leaves a run active; a benchmark
+  case that is too slow fails instead of aborting the benchmark; a slow answer no
+  longer replaces the run selected in the Local AI window.
+- Added the `Local model evaluation` workflow, which runs each registered model
+  with real inference. It approves nothing.
 - Added `scripts/benchmark_local_model.py`, `docs/LOCAL_MODEL_EVALUATION.md` and
   `docs/DESKTOP_VALIDATION.md`.
 

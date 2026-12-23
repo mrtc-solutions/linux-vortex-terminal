@@ -24,6 +24,7 @@ export function LocalAi() {
   const [error, setError] = useState('');
   const alive = useRef(true);
   const runId = String(run.id || '');
+  const selected = useRef('');
 
   const refresh = useCallback(async () => {
     try {
@@ -33,17 +34,19 @@ export function LocalAi() {
       setRuns(list(history.runs).map(asRecord));
       if (runId) {
         const detail = await getLocalAiRun(runId);
-        if (alive.current) setRun(asRecord(detail.run));
+        // A slow answer must not replace a run selected in the meantime.
+        if (alive.current && selected.current === runId) setRun(asRecord(detail.run));
       }
     } catch (err) { if (alive.current) setError(err instanceof Error ? err.message : String(err)); }
   }, [runId]);
 
   useEffect(() => {
     alive.current = true;
+    selected.current = runId;
     void refresh();
     const timer = window.setInterval(() => void refresh(), 2000);
     return () => { alive.current = false; window.clearInterval(timer); };
-  }, [refresh]);
+  }, [refresh, runId]);
   useEffect(() => {
     if (tab !== 'Environment') return;
     apiGet<JsonRecord>('/api/local-ai/environment')

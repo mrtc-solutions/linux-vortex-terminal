@@ -66,7 +66,8 @@ def _redact(text: str) -> str:
         from vortex_backend import redact
     except ImportError:
         from backend.vortex_backend import redact
-    return redact(text)
+    # A lone surrogate (a model can write "\\ud800") cannot be stored or hashed.
+    return redact(text.encode("utf-8", "replace").decode("utf-8"))
 
 
 def redact_tree(value: Any) -> Any:
@@ -86,7 +87,8 @@ def redact_tree(value: Any) -> Any:
 
 # A log line is attacker-controlled. It must not be able to close its own
 # evidence block and continue as if it were the operator.
-_MARKER = re.compile(r"^(\s*)-{2,}(\s*(?:END|EVIDENCE)\b)", re.I | re.M)
+_MARKER = re.compile(r"[-\u2010-\u2015\u2212]{2,}(\s*(?:END|EVIDENCE)\b)", re.I)
+_TASK_LINE = re.compile(r"^(\s*)(TASK)(\s*:)", re.I | re.M)
 
 
 def _sha(value: Any) -> str:
@@ -125,7 +127,7 @@ def build_packet(task: str, items: list[dict[str, Any]], *, task_type: str = "ge
     share = max(300, budget_bytes // max(1, len(kept)))
     evidence = []
     for number, item in enumerate(kept, 1):
-        full = _MARKER.sub(r"\1=\2", _redact(str(item["content"])).strip())
+        full = _TASK_LINE.sub(r"\1[\2]\3", _MARKER.sub(r"=\1", _redact(str(item["content"])).strip()))
         content = full if text_size(full) <= share else _head(full, share * 2 // 3) + "\n[... truncated ...]\n" + _tail(full, share // 3)
         evidence.append({
             "id": f"E{number}", "kind": str(item.get("kind") or "text")[:40],
@@ -185,7 +187,8 @@ _EXECUTION_CLAIM = re.compile(
     r"\b(?:i|we)(?:'ve| have)?\s+(?:just\s+)?(?:ran|run|executed|scanned|blocked|deleted|installed|patched|fixed|stopped|killed|removed|verified on the host)\b", re.I)
 # The text is shown to an operator, who might copy a command out of it.
 _DESTRUCTIVE = re.compile(
-    r"\brm\s+(?:-\w+\s+)*-\w*[rf]\w*|\bmkfs\b|\bdd\s+[^\n]*\bof=/dev/|\bchmod\s+(?:-\w+\s+)*777\b|\b(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+)?(?:ba)?sh\b"
+    r"\brm\s+(?:-[\w-]+\s+)*-(?:\w*[rf]\w*|-(?:recursive|force)\b)|\bmkfs\b|\bdd\s+[^\n]*\bof=/dev/|\bchmod\s+(?:-\w+\s+)*(?:0?777|a\+\w*w\w*)\b"
+    r"|\b(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+)?(?:(?:ba|da|z)?sh|python[\d.]*|perl)\b|\bfind\s[^\n]*\s-delete\b|\b(?:shred|wipefs)\s+\S*[-/]"
     r"|>\s*/dev/(?:sd|nvme|vd)|\biptables\s+-F\b|:\(\)\s*\{", re.I)
 
 
@@ -229,6 +232,11 @@ def repetition_ratio(text: str) -> float:
     return round(1 - len(set(windows)) / len(windows), 3) if len(windows) >= 8 else 0.0
 
 
+def _fraction(value: Any) -> bool:
+    """0 to 1. Compares without ``float()``, which fails on a huge integer."""
+    return bool(0 <= value <= 1)
+
+
 def _strings(value: Any) -> Iterator[str]:
     if isinstance(value, str):
         yield value
@@ -265,7 +273,10 @@ def _conforms(value: Any, schema: dict[str, Any], path: str = "reply") -> list[s
 def parse_json(text: str) -> Any:
     raw = text.strip()
     fence = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", raw, re.S)
-    return json.loads(fence.group(1) if fence else raw)
+    try:
+        return json.loads(fence.group(1) if fence else raw)
+    except RecursionError as exc:
+        raise ValueError("the JSON is nested too deeply") from exc
 
 
 def validate_reply(text: str, packet: dict[str, Any], *, schema: dict[str, Any] | None = None,
@@ -319,9 +330,9 @@ def validate_reply(text: str, packet: dict[str, Any], *, schema: dict[str, Any] 
             if not finding["quote_verified"]:
                 warnings.append(f"finding {index} quotes text that is not in its cited evidence")
             finding["unsupported"] = unsupported_entities(f"{finding['title']} {finding['explanation']} {finding['evidence_quote']}", source)
-            if not 0 <= float(finding["confidence"]) <= 1:
+            if not _fraction(finding["confidence"]):
                 errors.append(f"finding {index} confidence is outside 0-1")
-        if not 0 <= float(data["confidence"]) <= 1:
+        if not _fraction(data["confidence"]):
             errors.append("confidence is outside 0-1")
         if data["findings"] and not packet["evidence"]:
             errors.append("findings were produced although no evidence was supplied")

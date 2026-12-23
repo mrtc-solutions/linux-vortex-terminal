@@ -84,18 +84,25 @@ def prepare(store: Any, client: OllamaClient, settings: dict[str, Any], model: d
 
 
 def infer(store: Any, settings: dict[str, Any], model: dict[str, Any], messages: list[dict[str, str]], *,
-          schema: dict[str, Any] | None = None, max_tokens: int | None = None, timeout: float | None = None,
+          schema: dict[str, Any] | None = None, max_tokens: int | None = None, timeout: float | None = None, deadline: float | None = None,
           cancel: threading.Event | None = None, client: OllamaClient | None = None,
           keep_alive: Any = None, on_token: Any = None) -> dict[str, Any]:
-    """Run one bounded inference and return text, metrics, and memory facts."""
+    """Run one bounded inference and return text, metrics, and memory facts.
+
+    ``timeout`` starts when this model gets its turn: waiting for another
+    inference is not its fault. ``deadline`` (monotonic) also covers the wait.
+    """
     client = client or registry.client_for(settings)
     output = int(max_tokens or settings.get("local_ai_max_output_tokens") or 384)
     limit = float(timeout or settings.get("local_ai_timeout_seconds") or 180)
     prompt_tokens = sum(estimate_tokens(item["content"]) + 8 for item in messages)
     context = choose_context(settings, prompt_tokens, output, (model.get("details") or {}).get("context_length"))
     thinking = "thinking" in ((model.get("details") or {}).get("ollama_capabilities") or [])
-    started = time.monotonic()
-    with GATE.slot(model["name"], wait_seconds=limit, cancel=cancel):
+    wait = limit if deadline is None else min(limit, deadline - time.monotonic())
+    with GATE.slot(model["name"], wait_seconds=wait, cancel=cancel):
+        ends = time.monotonic() + limit
+        if deadline is not None:
+            ends = min(ends, deadline)
         memory = prepare(store, client, settings, model, context)
         reply = client.chat(
             model["name"], messages, stream=True, format=schema,
@@ -103,7 +110,7 @@ def infer(store: Any, settings: dict[str, Any], model: dict[str, Any], messages:
             # Hidden reasoning would spend the small output budget.
             think=False if thinking else None,
             keep_alive=keep_alive if keep_alive is not None else str(settings.get("model_keepalive") or "15m"),
-            timeout=max(1.0, limit - (time.monotonic() - started)), cancel=cancel, on_token=on_token)
+            timeout=max(1.0, ends - time.monotonic()), cancel=cancel, on_token=on_token)
         measured = next((int(row.get("size") or 0) // 1024 ** 2 for row in client.ps() if row["name"].lower() == model["name"].lower()), 0)
     memory["available_after_mb"] = available_mb()
     if measured:

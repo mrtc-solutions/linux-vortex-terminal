@@ -203,7 +203,7 @@ class OllamaClient:
     def _decode(raw: bytes) -> dict[str, Any]:
         try:
             value = json.loads(raw)
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             raise OllamaError("invalid_response", "Ollama returned malformed JSON.") from exc
         if not isinstance(value, dict):
             raise OllamaError("invalid_response", "Ollama returned an unexpected JSON shape.")

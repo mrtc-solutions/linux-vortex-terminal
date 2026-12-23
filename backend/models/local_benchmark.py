@@ -146,6 +146,7 @@ def run_benchmark(store: Any, settings: dict[str, Any], name: str, capabilities:
     for capability in wanted:
         structured = capability in orchestrator.SPECIALIST_CAPABILITIES
         cases, speeds, walls = [], [], []
+        last: dict[str, Any] = {"memory": {}, "context_tokens": None}
         for case_id, prompt, item, grade in CASES[capability]:
             if progress:
                 progress(f"{capability}/{case_id}", done, total)
@@ -154,7 +155,17 @@ def run_benchmark(store: Any, settings: dict[str, Any], name: str, capabilities:
             task, pasted = (prompt, evidence) if item else orchestrator.split_request(prompt)
             packet = ev.build_packet(task, pasted, task_type=capability)
             schema = ev.FINDINGS_SCHEMA if structured else None
-            reply = runtime.infer(store, settings, model, orchestrator._messages(packet, schema, None), schema=schema, cancel=cancel, client=client)
+            try:
+                reply = runtime.infer(store, settings, model, orchestrator._messages(packet, schema, None), schema=schema, cancel=cancel, client=client)
+            except OllamaError as exc:
+                if exc.kind != "timeout":
+                    raise
+                # Too slow is an answer about this model, so the case fails.
+                cases.append({"id": case_id, "passed": False, "errors": [exc.detail], "wall_ms": int(float(settings.get("local_ai_timeout_seconds") or 180) * 1000), "reply": ""})
+                walls.append(cases[-1]["wall_ms"])
+                done += 1
+                continue
+            last = reply
             checked = ev.validate_reply(reply["text"], packet, schema=schema, done_reason=reply["done_reason"])
             passed = checked["ok"] and bool(grade(reply["text"], checked["data"]))
             metrics = reply["metrics"]
@@ -166,7 +177,7 @@ def run_benchmark(store: Any, settings: dict[str, Any], name: str, capabilities:
         good = sum(case["passed"] for case in cases)
         summary = {"median_ms": int(statistics.median(walls)), "max_ms": max(walls),
                    "tokens_per_second": round(statistics.mean(speeds), 2) if speeds else None,
-                   "memory_mb": reply["memory"].get("measured_mb"), "context_tokens": reply["context_tokens"]}
+                   "memory_mb": last["memory"].get("measured_mb"), "context_tokens": last["context_tokens"]}
         validated = good / len(cases) >= PASS_RATE
         registry.save_benchmark(store, name, capability, model["digest"], SUITE, good, len(cases), validated, summary, cases)
         results[capability] = {"passed": good, "total": len(cases), "validated": validated, "metrics": summary}

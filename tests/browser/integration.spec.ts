@@ -308,3 +308,31 @@ test('a late review stays out of another conversation', async ({ page }) => {
   await page.waitForTimeout(500);
   await expect(page.getByText(new RegExp(REVIEW_TEXT))).toHaveCount(0);
 });
+
+test('a slow answer for an earlier run does not replace the selected run', async ({ page }) => {
+  await boot(page);
+  const row = (id: string, task: string) => ({ id, mode: 'fast', task_type: task, state: 'answered', source: 'operator', started_at: '2026-12-23T00:00:00Z' });
+  const rows = [row('a', 'coding'), row('b', 'general')];
+  let release = () => {};
+  let held = false;
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  let answeredA = false;
+  await page.route('**/api/local-ai/runs**', async route => {
+    const id = new URL(route.request().url()).pathname.split('/')[4];
+    if (!id) return route.fulfill({ json: { runs: rows } });
+    if (id === 'a') { held = true; await wait; }
+    await route.fulfill({ json: { run: { ...rows.find(item => item.id === id), result: { answer: `answer of ${id}` } } } });
+    if (id === 'a') answeredA = true;
+  });
+  await open(page, 'Local AI');
+  await page.getByRole('tab', { name: 'Run', exact: true }).click();
+  await page.getByRole('button', { name: /coding/ }).click();
+  await expect.poll(() => held).toBe(true);
+  await page.getByRole('button', { name: /· general ·/ }).click();
+  await expect(page.getByText('answer of b')).toBeVisible();
+  release();
+  await expect.poll(() => answeredA).toBe(true);
+  await page.waitForTimeout(500);
+  await expect(page.getByText('answer of b')).toBeVisible();
+  await expect(page.getByText('answer of a')).toHaveCount(0);
+});
