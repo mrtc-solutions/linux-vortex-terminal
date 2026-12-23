@@ -49,6 +49,7 @@ export const Launcher: React.FC<LauncherProps> = ({ onGoTab, onOpenPopup, onClos
     { label: 'Conversations', hint: 'Threads', icon: <History className="w-5 h-5" />, action: go(() => onOpenPopup('history')) },
     { label: 'Memory', hint: 'Knowledge', icon: <Database className="w-5 h-5" />, action: go(() => onOpenPopup('memory')) },
     { label: 'Settings', hint: 'Policy', icon: <SettingsIcon className="w-5 h-5" />, action: go(() => onOpenPopup('settings')) },
+    { label: 'Local AI', hint: 'Models and modes', icon: <Bot className="w-5 h-5" />, action: go(() => onOpenPopup('localai')) },
     { label: 'AI Ops', hint: 'Advisory trace', icon: <Cpu className="w-5 h-5" />, action: go(() => onOpenPopup('aiops')) },
     { label: 'Help', hint: 'Reference', icon: <CircleHelp className="w-5 h-5" />, action: go(() => onOpenPopup('helpwin')) },
     { label: 'About', hint: 'App + downloads', icon: <Info className="w-5 h-5" />, action: go(() => onOpenPopup('about')) },

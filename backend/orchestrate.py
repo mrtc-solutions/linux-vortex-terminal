@@ -71,6 +71,8 @@ def compose_secondary_advisory(primary: dict[str, Any] | None, council: dict[str
     explicit ``fallback.used == False`` marker.
     """
     primary = dict(primary or {})
+    if primary.get("state") in {"running", "deferred"}:
+        return primary  # nothing failed: the orchestrator's review comes later
     if primary.get("state") == "responded":
         # The local router may already have fallen back from a configured or
         # failed primary to another installed advisory model. Preserve that
@@ -181,8 +183,10 @@ def _conversation_turn(workspace: Any, request: str, conversation: dict[str, Any
     """
     try:
         from backend.conversation import respond
+        from backend.models import orchestrator
     except ImportError:
         from conversation import respond
+        from models import orchestrator
     history = []
     try:
         history = [
@@ -192,11 +196,16 @@ def _conversation_turn(workspace: Any, request: str, conversation: dict[str, Any
         ][:-1]  # the current user message was just appended
     except Exception:
         history = []
-    result = respond(
-        request, settings, history=history,
-        workspace=workspace, store=workspace.store if workspace else None,
-        conversation_id=conversation["id"],
-    )
+    if orchestrator.owns_conversation(workspace.store, settings, conversation["id"], request):
+        result = orchestrator.answer_conversation(
+            workspace.store, request, settings, conversation_id=conversation["id"], history=history,
+            run_id=settings.get("local_ai_run_id"))
+    else:
+        result = respond(
+            request, settings, history=history,
+            workspace=workspace, store=workspace.store if workspace else None,
+            conversation_id=conversation["id"],
+        )
     if result.get("state") == "responded":
         reply = str(result.get("reply") or "").strip()
     else:
@@ -212,6 +221,7 @@ def _conversation_turn(workspace: Any, request: str, conversation: dict[str, Any
         "ai": {key: result.get(key) for key in ("state", "provider", "provider_name", "model", "free", "latency_ms", "mode") if key in result},
         "arbitration": result.get("arbitration"),
         "historical_contribution": result.get("historical_contribution") or "none",
+        "orchestration": result.get("orchestration"),
     }
     assistant = workspace.add_message(conversation["id"], "vortex", reply, meta)
     if result.get("arbitration") and workspace:
@@ -233,6 +243,7 @@ def _conversation_turn(workspace: Any, request: str, conversation: dict[str, Any
         "ai": {**(meta["ai"]), "attempts": result.get("attempts") or [], "consensus": result.get("consensus")},
         "arbitration": result.get("arbitration"),
         "historical_contribution": result.get("historical_contribution") or "none",
+        "orchestration": result.get("orchestration"),
         "task": None,
         "plan": None,
         "guardian": None,
@@ -245,12 +256,16 @@ def _conversation_turn(workspace: Any, request: str, conversation: dict[str, Any
 def run_turn(store: Any, workspace: Any, executor: Any, request: str, *, cwd: str | None, engagement_id: str | None, conversation_id: str | None, settings: dict[str, Any], confirm: bool = False, approval_token: str | None = None, allow_root: bool = False, force_plan: bool = False) -> dict[str, Any]:
     try:
         from agents.council import consult
-        from models.router import advise as local_ai_advise, advisory_workers
+        from models import orchestrator
+        from models.orchestrator import advise as local_ai_advise
+        from models.router import advisory_workers
         from security.guardian import evaluate
         from vortex_backend import build_plan
     except ImportError:
         from backend.agents.council import consult
-        from backend.models.router import advise as local_ai_advise, advisory_workers
+        from backend.models import orchestrator
+        from backend.models.orchestrator import advise as local_ai_advise
+        from backend.models.router import advisory_workers
         from backend.security.guardian import evaluate
         from backend.vortex_backend import build_plan
 
@@ -272,6 +287,8 @@ def run_turn(store: Any, workspace: Any, executor: Any, request: str, *, cwd: st
         except ImportError:
             from conversation import classify
         routing = classify(request)
+        if routing.get("category") != "conversation" and orchestrator.is_review_request(store, settings, request, conversation["id"]):
+            routing = {**routing, "category": "conversation", "reason": "pasted material for the selected local AI mode"}
         if routing.get("category") == "conversation":
             result = _conversation_turn(workspace, request, conversation, settings)
             result["routing"] = routing
@@ -294,8 +311,11 @@ def run_turn(store: Any, workspace: Any, executor: Any, request: str, *, cwd: st
     started = time.monotonic()
     council = consult(plan, task, observation=observation)
     latency = int((time.monotonic() - started) * 1000)
-    local_ai = local_ai_advise(request, plan=plan, phase="plan", settings=settings)
+    local_ai = local_ai_advise(store, request, plan=plan, phase="plan", settings=settings,
+                               mode=settings.get("local_ai_task_mode"), conversation_id=conversation["id"], task_id=task["id"])
     local_ai = compose_secondary_advisory(local_ai, council, plan)
+    if settings.get("local_ai_task_mode"):
+        orchestrator.remember_plan_mode(store, plan["id"], settings["local_ai_task_mode"])
     plan_workers = list(plan.get("workers") or [])
     if plan_workers:
         plan_workers = [item for item in plan_workers if item.get("id") != "local-model"]
@@ -520,6 +540,14 @@ def stop_all(executor: Any, sessions: Any, workspace: Any | None = None, remote:
     for session in sessions.list():
         if session.get("status") == "running" and sessions.kill(session["id"]):
             killed_sessions += 1
+    try:
+        try:
+            from backend.models import local_benchmark, orchestrator
+        except ImportError:
+            from models import local_benchmark, orchestrator
+        inferences = orchestrator.cancel_run() + int(local_benchmark.cancel_job())
+    except ImportError:
+        inferences = 0
     paused = 0
     if workspace:
         for task in workspace.interrupted_tasks():
@@ -539,4 +567,5 @@ def stop_all(executor: Any, sessions: Any, workspace: Any | None = None, remote:
         "sessions_killed": killed_sessions,
         "tasks_paused": paused,
         "remote_sessions_closed": remote_closed,
+        "local_ai_cancelled": inferences,
     }

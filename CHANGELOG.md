@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- Added a local AI orchestrator for eight small Ollama models with Auto, Fast,
+  Specialist and Council modes, evidence packets, response validation,
+  benchmarks and operator approval. See `docs/LOCAL_AI_ORCHESTRATOR.md`.
+- Local inference is serialised, and memory is checked before a model is loaded.
+- Model downloads run one at a time by default and show progress for all layers.
+- Health and dashboard checks no longer run a model, which could make the
+  terminal report the sidecar as unreachable at startup.
+- Audit fixes for the orchestrator: the desktop app now permits its API routes
+  and waits longer than five minutes for a slow answer; secret-like text no
+  longer breaks a reply; evidence cannot imitate the packet markers; a one-word
+  quote no longer counts as support; reviews interrupted by a restart are
+  closed; the one-shot CLI waits for its review; destructive commands and
+  invented links in a reply are flagged.
+- Fixed local AI reviews that could disappear from the terminal: one failed
+  status check dropped the review, a reopened conversation did not restore it,
+  and a late review could appear in another conversation. The terminal now shows
+  that a review is running, and reports one that it cannot read.
+- Added `scripts/benchmark_local_model.py`, `docs/LOCAL_MODEL_EVALUATION.md` and
+  `docs/DESKTOP_VALIDATION.md`.
+
 - **Feature: Real dual-runtime architecture — `LOCAL_LINUX` + `WEB_CLOUD` (Vercel).**
   Vortex is now one product with two honest runtimes:
   - `backend/runtime_capabilities.py` — `RuntimeCapabilityManager` reporting the

@@ -1083,6 +1083,22 @@ class Store:
         with self.lock, self.connect() as db:
             db.execute("UPDATE operations SET started_at=?, ended_at=?, status=?, result_json=? WHERE id=?", (operation.get("started_at"), operation.get("ended_at"), operation["status"], canonical(operation), operation["id"]))
 
+    def attach_review(self, op_id: str, review: dict[str, Any]) -> bool:
+        """Set only ``analysis.local_ai``, in one transaction.
+
+        The review arrives after the operation finished, so writing back a whole
+        stale copy could undo a newer change.
+        """
+        with self.lock, self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT result_json FROM operations WHERE id=?", (op_id,)).fetchone()
+            operation = json.loads(row[0]) if row else {}
+            if not isinstance(operation.get("analysis"), dict):
+                return False
+            operation["analysis"]["local_ai"] = review
+            db.execute("UPDATE operations SET result_json=? WHERE id=?", (canonical(operation), op_id))
+        return True
+
     def get_operation(self, op_id: str) -> dict[str, Any] | None:
         with self.connect() as db:
             row = db.execute("SELECT result_json FROM operations WHERE id=?", (op_id,)).fetchone()
@@ -3259,6 +3275,8 @@ def model_settings_snapshot(settings: dict[str, Any] | None = None, *, offline: 
         "model_timeout_seconds",
         "model_max_parallel",
         "model_keepalive",
+        "local_ai_task_mode",
+        "local_ai_interpret",
     )
     snapshot = {key: source.get(key) for key in keys if key in source}
     if offline is not None:
@@ -3416,6 +3434,10 @@ class ExecutionManager:
     def shutdown(self, timeout: float = 5.0) -> None:
         """Cancel, reap, and join every operation owned by this sidecar."""
         timeout = max(0.5, min(float(timeout), 30.0))
+        try:
+            _load("models.orchestrator").cancel_run(store=self.store)
+        except (ImportError, OSError, sqlite3.Error):
+            pass
         with self.lock:
             self._closing = True
             operation_ids = list(self.cancel_events)
@@ -3705,9 +3727,11 @@ class ExecutionManager:
                 return "systemd unit is not loaded; mutation was not run"
         return None
 
+    # Execution stops at the first required failure, so an operation may hold fewer
+    # results than its plan has commands. strict=False below is deliberate.
     def _collect_adapter_facts(self, plan: dict[str, Any], op: dict[str, Any]) -> dict[str, Any]:
         grouped: dict[str, list[dict[str, Any]]] = {}
-        for spec, command in zip(plan.get("commands", []), op.get("commands", [])):
+        for spec, command in zip(plan.get("commands", []), op.get("commands", []), strict=False):
             adapter_id = spec.get("adapter_id")
             if adapter_id:
                 grouped.setdefault(adapter_id, []).append(command)
@@ -3721,7 +3745,7 @@ class ExecutionManager:
 
     def _collect_artifacts(self, plan: dict[str, Any], op: dict[str, Any]) -> list[dict[str, Any]]:
         artifacts: list[dict[str, Any]] = []
-        for spec, command in zip(plan.get("commands", []), op.get("commands", [])):
+        for spec, command in zip(plan.get("commands", []), op.get("commands", []), strict=False):
             adapter_id = spec.get("adapter_id")
             try:
                 if adapter_id == "security.http.headers":
@@ -3804,7 +3828,7 @@ class ExecutionManager:
                             return
             statuses = [x["status"] for x in op["commands"]]
             required_statuses = [
-                result["status"] for spec, result in zip(plan.get("commands", []), op["commands"])
+                result["status"] for spec, result in zip(plan.get("commands", []), op["commands"], strict=False)
                 if not spec.get("allow_failure", False)
             ]
             if op.get("execution_gate", {}).get("state") == "blocked": op["status"] = "failed"
@@ -3822,12 +3846,19 @@ class ExecutionManager:
             op["facts"] = self._collect_adapter_facts(plan, op)
             op["artifacts"] = self._collect_artifacts(plan, op)
             op["analysis"] = make_analysis(plan, op)
+            review_work = None
             advisory_workers = lambda _value: [{"id": "local-model", "state": "unavailable", "role": "advisory only", "evidence_used": False}]
             try:
                 settings_now = dict(_load("config").load_settings())
                 settings_now.update(op.get("settings_snapshot") or {})
                 router = _load("models.router")
-                local_ai = router.advise(plan.get("request", ""), plan=plan, operation=op, phase="interpret", settings=settings_now)
+                workspace_ref = getattr(self, "workspace", None)
+                owner_task = (workspace_ref.find_task_by_plan(plan["id"]) if workspace_ref is not None else None) or {}
+                local_ai = _load("models.orchestrator").interpret_operation(
+                    self.store, plan, op, settings_now, owner_task.get("conversation_id"), owner_task.get("id"))
+                if local_ai is None:
+                    local_ai = router.advise(plan.get("request", ""), plan=plan, operation=op, phase="interpret", settings=settings_now)
+                review_work = local_ai.pop("_start", None)
                 advisory_workers = router.advisory_workers
                 # When the primary local model did not respond, the agent
                 # council is the honest secondary advisory layer. The task
@@ -3848,6 +3879,8 @@ class ExecutionManager:
             op["analysis"]["workers"] = op["workers"]
             op["analysis"]["next_steps"] = analysis_next_steps(plan, op)
             self.store.update_operation(op)
+            if review_work is not None:
+                threading.Thread(target=review_work, name="vortex-local-review", daemon=True).start()
             self.store.append_audit("operation_finished", {"operation_id": op["id"], "plan_id": plan["id"], "status": op["status"], "output_digest": op["output_digest"]})
             workspace = getattr(self, "workspace", None)
             if workspace is not None:
@@ -4477,8 +4510,8 @@ class VortexHandler(BaseHTTPRequestHandler):
         raw_len = self.headers.get("Content-Length", "0")
         try:
             length = int(raw_len)
-        except (TypeError, ValueError):
-            raise ValueError("invalid content length")
+        except (TypeError, ValueError) as exc:
+            raise ValueError("invalid content length") from exc
         if length < 0 or length > 256 * 1024:
             raise ValueError("request too large")
         payload = json.loads(self.rfile.read(length) or b"{}")
@@ -4649,6 +4682,76 @@ class VortexHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
 
+    def _local_ai_options(self, body: dict[str, Any], settings: dict[str, Any]) -> None:
+        """Per-task mode override and a client-chosen run id for live progress."""
+        mode, run_id = self._optional_str(body, "ai_mode"), self._optional_str(body, "ai_run_id")
+        if mode is not None:
+            if mode not in _load("models.orchestrator").MODES:
+                raise ValueError("ai_mode must be auto, fast, specialist, or council")
+            settings["local_ai_task_mode"] = mode
+        if run_id is not None:
+            if not re.fullmatch(r"[0-9a-f]{32}", run_id) or _load("models.orchestrator").get_run(self.store, run_id):
+                raise ValueError("ai_run_id must be a new 32-character hexadecimal id")
+            settings["local_ai_run_id"] = run_id
+
+    def _local_ai_post(self, path: str, body: dict[str, Any]) -> None:
+        """Operator actions on the local orchestrator. None of them executes a command."""
+        orchestrator, registry = _load("models.orchestrator"), _load("models.local_registry")
+        settings = _load("config").load_settings()
+        name = self._text(body, "name")
+        action = path[len("/api/local-ai/"):]
+        try:
+            if action in {"runs", "explain"}:
+                request = self._text(body, "request")
+                if not request or len(request) > 20000:
+                    raise ValueError("request must be 1 to 20000 characters")
+                task, items = orchestrator.split_request(request)
+                options = {"mode": self._optional_str(body, "ai_mode"), "conversation_id": self._optional_str(body, "conversation_id"), "evidence": items}
+                if action == "explain":
+                    return self._json(200, {"decision": orchestrator.explain(self.store, settings, task, **options)})
+                return self._json(202, {"run": orchestrator.start(self.store, settings, task, **options)})
+            if action == "cancel":
+                return self._json(202, {"cancelled": orchestrator.cancel_run(self._optional_str(body, "run_id"))})
+            if action == "session-mode":
+                conversation = self._text(body, "conversation_id")
+                if not conversation or not self.workspace.get_conversation(conversation):
+                    raise ValueError("a known conversation_id is required")
+                registry.set_session_mode(self.store, conversation, self._optional_str(body, "mode"))
+                return self._json(200, {"session_mode": registry.session_mode(self.store, conversation)})
+            if action == "benchmark/cancel":
+                return self._json(202, {"cancelled": _load("models.local_benchmark").cancel_job()})
+            if not name:
+                raise ValueError("model name is required")
+            name = registry.require(name)
+            if action == "pull":
+                if any(item["name"] == name and item["available"] for item in registry.snapshot(self.store, settings)["models"]):
+                    raise ValueError("This model is already installed and verified; nothing was downloaded.")
+                return self._json(202, {"download": _load("models.manager").pull_model(name, queue=True)})
+            if action == "load":
+                return self._json(200, {"model": _load("models.local_runtime").load(self.store, settings, name)})
+            if action == "unload":
+                return self._json(200, {"model": _load("models.local_runtime").unload(settings, name)})
+            if action == "benchmark":
+                capabilities = body.get("capabilities")
+                if capabilities is not None and (not isinstance(capabilities, list) or not all(isinstance(item, str) for item in capabilities)):
+                    raise ValueError("capabilities must be a list of names")
+                return self._json(202, {"benchmark": _load("models.local_benchmark").start_job(self.store, settings, name, capabilities)})
+            if action in {"approve", "enable"}:
+                value = body.get("value")
+                if not isinstance(value, bool):
+                    raise ValueError("value must be true or false")
+                if action == "approve":
+                    registry.approve(self.store, settings, name, value)
+                else:
+                    registry.set_enabled(self.store, name, value)
+                self.store.append_audit(f"local_model_{action}", {"model": name, "value": value})
+                return self._json(200, {"model": next(item for item in registry.snapshot(self.store, settings)["models"] if item["name"] == name)})
+        except Exception as exc:
+            if hasattr(exc, "kind") and hasattr(exc, "detail"):  # OllamaError
+                return self._json(409, {"error": {"code": f"ollama_{exc.kind}", "message": redact(exc.detail)}})
+            raise
+        return self._json(404, {"error": {"code": "not_found", "message": "unknown local AI action"}})
+
     def do_GET(self) -> None:
         if not self._guard_request(): return
         parsed = urllib.parse.urlparse(self.path); path = parsed.path
@@ -4701,6 +4804,22 @@ class VortexHandler(BaseHTTPRequestHandler):
                 load_settings = _load("config").load_settings
                 providers_manager = _load("providers.manager").manager()
                 return self._json(200, {"diagnostics": providers_manager.diagnostics(load_settings())})
+            if path == "/api/local-ai":
+                settings = _load("config").load_settings()
+                payload = _load("models.orchestrator").status(self.store, settings)
+                payload["benchmark"] = _load("models.local_benchmark").job()
+                conversation = (urllib.parse.parse_qs(parsed.query).get("conversation_id") or [""])[0][:80]
+                payload["session_mode"] = _load("models.local_registry").session_mode(self.store, conversation)
+                return self._json(200, {"local_ai": payload})
+            if path == "/api/local-ai/environment":
+                return self._json(200, {"environment": _load("models.local_registry").environment()})
+            if path == "/api/local-ai/runs":
+                return self._json(200, {"runs": _load("models.orchestrator").list_runs(self.store)})
+            if path.startswith("/api/local-ai/runs/"):
+                found = _load("models.orchestrator").get_run(self.store, path.rsplit("/", 1)[-1])
+                if not found:
+                    return self._json(404, {"error": {"code": "not_found", "message": "local AI run not found"}})
+                return self._json(200, {"run": found})
             if path == "/api/ollama":
                 query = urllib.parse.parse_qs(parsed.query)
                 if _query_flag(query, "fresh"):
@@ -5697,6 +5816,7 @@ class VortexHandler(BaseHTTPRequestHandler):
                 settings = load_settings()
                 if self._flag(body, "offline"):
                     settings["offline"] = True
+                self._local_ai_options(body, settings)
                 result = run_turn(self.store, self.workspace, self.executor, request.strip(), cwd=self._optional_str(body, "cwd"), engagement_id=self._optional_str(body, "engagement_id"), conversation_id=self._optional_str(body, "conversation_id"), settings=settings, confirm=self._flag(body, "confirm"), approval_token=self._text(body, "approval_token"))
                 return self._json(200, result)
             if path == "/api/agent/runs":
@@ -5708,6 +5828,7 @@ class VortexHandler(BaseHTTPRequestHandler):
                 settings = load_settings()
                 if self._flag(body, "offline"):
                     settings["offline"] = True
+                self._local_ai_options(body, settings)
                 try:
                     result = agent.start_run(self.store, self.workspace, self.executor, goal.strip(), max_steps=body.get("max_steps", agent.DEFAULT_MAX_STEPS), cwd=self._optional_str(body, "cwd"), engagement_id=self._optional_str(body, "engagement_id"), conversation_id=self._optional_str(body, "conversation_id"), settings=settings)
                 except RuntimeError as exc:
@@ -5803,6 +5924,8 @@ class VortexHandler(BaseHTTPRequestHandler):
             if path == "/api/settings":
                 save_settings = _load("config").save_settings
                 return self._json(200, {"settings": save_settings(body if isinstance(body, dict) else {})})
+            if path.startswith("/api/local-ai/"):
+                return self._local_ai_post(path, body)
             if path == "/api/ollama/install":
                 manager = _load("models.manager")
                 confirmed = self._flag(body, "confirm")
@@ -6128,6 +6251,7 @@ def serve(host: str = "127.0.0.1", port: int = 8765, token: str | None = None, f
         # task stuck in EXECUTING forever.
         try:
             handler.workspace.reconcile_orphaned_tasks()
+            _load("models.orchestrator").reconcile_reviews(handler.store)
         except (OSError, sqlite3.Error):
             pass
         try:
