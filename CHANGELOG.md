@@ -30,7 +30,10 @@
   instead of being forced into a findings form; models are told which categories
   and severities exist, instead of seeing only `benign`; an exact quote of
   repetitive log lines is no longer rejected as repetition; a model that Ollama
-  stops for looping counts as a bad reply, not as an outage. The benchmark suite
+  stops for looping counts as a bad reply, not as an outage; the labels in
+  "classify as one of: A, B" are no longer moved into the evidence that models
+  are told not to obey; replies hold at most three findings, so fewer are cut
+  off. The benchmark suite
   is now `vortex-local-2`.
 - Added the `Local model evaluation` workflow, which runs each registered model
   with real inference. It approves nothing.

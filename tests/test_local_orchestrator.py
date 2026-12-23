@@ -401,7 +401,7 @@ class ValidatorTests(unittest.TestCase):
         self.assertEqual(["ip:203.0.113.90"], ev.unsupported_entities("203.0.113.90", "from 203.0.113.9 port"))
 
     def test_several_findings_are_not_mistaken_for_repetition(self) -> None:
-        many = [finding(title=f"Issue {number}") for number in range(5)]
+        many = [finding(title=f"Issue {number}") for number in range(ev.MAX_FINDINGS)]
         self.assertTrue(self.check(findings(*many), schema=ev.FINDINGS_SCHEMA)["ok"])
         doubled = self.check(findings(finding(), finding()), schema=ev.FINDINGS_SCHEMA)
         self.assertEqual(1, len(doubled["data"]["findings"]))
@@ -755,6 +755,16 @@ class HostileReplyAndContentionTests(Base):
         run = self.run_mode("council", "Review this Python function", [{"kind": "code", "content": "def f(): pass"}])
         self.assertEqual(("answered", "security_coding"), (run["state"], run["task_type"]), run["result"])
         self.assertIn("not written code", run["mode_reason"])
+
+    def test_classification_labels_stay_in_the_task(self) -> None:
+        request = "Classify this log line as exactly one of: AUTH, DISK, NETWORK. Line: 'sshd: Failed password for admin'."
+        self.assertEqual((request, []), orchestrator.split_request(request))
+        self.assertEqual("classification", orchestrator.classify_task(request)["task_type"])
+        self.settings["local_ai_task_mode"] = "fast"
+        self.assertTrue(orchestrator.is_review_request(self.store, self.settings, request, None))
+        self.assertFalse(orchestrator.is_review_request(self.store, self.settings, "run: nmap -sV 127.0.0.1 and then list every open port", None))
+        task, items = orchestrator.split_request("Summarise: the nightly backup failed because the disk on db2 was full.")
+        self.assertEqual(("Summarise", 1), (task, len(items)))
 
     def test_the_model_is_told_the_allowed_values(self) -> None:
         packet = ev.build_packet("q", EVIDENCE, task_type="security_analysis")

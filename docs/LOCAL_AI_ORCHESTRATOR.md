@@ -35,7 +35,7 @@ model digest. If the model changes, benchmark and approve it again.
 | --- | --- |
 | Auto | Uses the lowest-cost adequate mode and shows the reason. |
 | Fast | One model, one answer, then validation. Another approved model is used only if the first is unavailable, and that is recorded. |
-| Specialist | The best validated specialist gets a structured evidence packet. If there is none, Vortex says so and runs nothing else. A coding specialist returns its code as text. |
+| Specialist | The best validated specialist gets a structured evidence packet. If there is none, Vortex says so and runs nothing else. It reports at most three findings, because a longer reply is cut off at the output limit. A coding specialist returns its code as text. |
 | Council | A primary, then a reviewer that gets the same original packet and never sees the first answer. Findings are checked against the evidence; votes are not counted. An unfinished review is labelled as such. Council compares findings, so it reviews code for vulnerabilities and cannot cross-check written code. |
 
 Choose a mode in this order of priority: one task (`@council …` at the start of

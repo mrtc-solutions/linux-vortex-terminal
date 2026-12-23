@@ -188,7 +188,7 @@ def summary(report: dict[str, Any]) -> str:
         lines.append(f"  {capability:<18} {item['passed']}/{item['total']}{extra}, median {item['metrics']['median_ms']} ms, max {item['metrics']['max_ms']} ms, {item['metrics']['tokens_per_second']} tokens/s")
         for case in item["cases"]:
             if not case["passed"]:
-                lines.append(f"      {case['id']}: {'; '.join(case['errors'][:1]) or 'wrong answer: ' + _gist(case['reply'])}")
+                lines.append(f"      {case['id']}: {'; '.join(case['errors'][:1]) or case.get('note') or 'wrong answer: ' + _gist(case['reply'])}")
     if walls:
         lines.append(f"All cases: median {int(statistics.median(walls))} ms, slowest {max(walls)} ms")
     for size in ("2048", "4096"):

@@ -59,6 +59,12 @@ def _finding(*patterns: str, severity: str = "low") -> Grader:
     return grade
 
 
+def _note(data: dict[str, Any] | None) -> str:
+    """Why a valid structured reply failed: what it claimed, and whether it proved it."""
+    found = [f"{item['title'][:40]} [{item['category']}, {item['severity']}, {ev.finding_status(item)}]" for item in (data or {}).get("findings", [])]
+    return "wrong finding: " + "; ".join(found) if found else "no finding"
+
+
 def _benign(text: str, data: dict[str, Any] | None) -> bool:
     """No false alarm: nothing above low severity on ordinary activity."""
     return data is not None and all(ev.SEVERITIES.index(item["severity"]) <= 1 or item["category"] == "benign" for item in data["findings"])
@@ -173,7 +179,8 @@ def run_benchmark(store: Any, settings: dict[str, Any], name: str, capabilities:
             walls.append(metrics["wall_ms"])
             if metrics.get("tokens_per_second"):
                 speeds.append(metrics["tokens_per_second"])
-            cases.append({"id": case_id, "passed": passed, "errors": checked["errors"][:3], "wall_ms": metrics["wall_ms"], "reply": reply["text"][:300]})
+            cases.append({"id": case_id, "passed": passed, "errors": checked["errors"][:3], "wall_ms": metrics["wall_ms"], "reply": reply["text"][:300],
+                          "note": _note(checked["data"]) if structured and not passed else ""})
             done += 1
         good = sum(case["passed"] for case in cases)
         summary = {"median_ms": int(statistics.median(walls)), "max_ms": max(walls),

@@ -24,12 +24,14 @@ CATEGORIES = (
     "privilege", "data_exposure", "availability", "benign", "other",
 )
 
+# More than this rarely fits the output limit, and a cut-off reply is useless.
+MAX_FINDINGS = 3
 _STRINGS = {"type": "array", "items": {"type": "string"}, "maxItems": 5}
 FINDINGS_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "summary": {"type": "string"},
-        "findings": {"type": "array", "maxItems": 5, "items": {
+        "findings": {"type": "array", "maxItems": MAX_FINDINGS, "items": {
             "type": "object",
             "properties": {
                 "title": {"type": "string"},
@@ -232,10 +234,6 @@ def repetition_ratio(text: str) -> float:
     return round(1 - len(set(windows)) / len(windows), 3) if len(windows) >= 8 else 0.0
 
 
-def _flat(text: str) -> str:
-    return " ".join(text.lower().split())
-
-
 def _fraction(value: Any) -> bool:
     """0 to 1. Compares without ``float()``, which fails on a huge integer."""
     return bool(0 <= value <= 1)
@@ -306,8 +304,8 @@ def validate_reply(text: str, packet: dict[str, Any], *, schema: dict[str, Any] 
     # In JSON, measure the values: key names repeat in every finding by design.
     passages = list(_strings(data)) if data is not None else [text]
     # Copying repetitive evidence, such as similar log lines, is a correct quote.
-    copied = _flat(packet_text(packet))
-    if any(repetition_ratio(passage) > 0.35 and _flat(passage) not in copied for passage in passages):
+    copied = _squash(packet_text(packet))
+    if any(repetition_ratio(passage) > 0.35 and _squash(passage) not in copied for passage in passages):
         errors.append("reply repeats itself")
     # Decode JSON escapes before looking for identifiers.
     readable = json.dumps(data, ensure_ascii=False) if data is not None else text
