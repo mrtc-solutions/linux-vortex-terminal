@@ -316,6 +316,9 @@ class HttpApiTests(unittest.TestCase):
         self.assertIn(b'"data": "remote"', body)
 
     def test_aiops_stream_emits_live_routing_snapshot(self):
+        def workers():
+            return [item for item in threading.enumerate() if "process_request_thread" in item.name]
+
         request = urllib.request.Request(self.base + "/api/aiops/stream")
         with urllib.request.urlopen(request, timeout=30) as response:
             self.assertEqual(response.status, 200)
@@ -327,6 +330,9 @@ class HttpApiTests(unittest.TestCase):
                     break
                 raw += chunk
                 self.assertLess(len(raw), 128 * 1024, "first stream event must arrive promptly")
+            # The stream must stay open between events while the client listens.
+            time.sleep(0.5)
+            self.assertEqual(1, len(workers()))
         text = raw.decode("utf-8")
         self.assertIn("event: routing", text)
         payload = None
@@ -338,6 +344,12 @@ class HttpApiTests(unittest.TestCase):
         self.assertIn("winner", payload["routing"])
         self.assertIn("ranking", payload["routing"])
         self.assertIn("models", payload)
+        # A closed stream must release its server thread, not sleep through the
+        # interval and then work on state that belongs to somebody else.
+        deadline = time.monotonic() + 5
+        while workers() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual([], workers())
 
     def test_http_security_headers_and_query_safe_logging(self):
         import contextlib

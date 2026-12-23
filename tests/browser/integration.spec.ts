@@ -235,3 +235,104 @@ test('bounded agent mode exposes backend refusal honestly', async ({ page }) => 
   await expect(agent.getByText(/No real model available/)).toBeVisible();
   await expect(agent.getByRole('button', { name: 'Approve exact agent step' })).toHaveCount(0);
 });
+
+// ---- Local AI review of a finished command. It arrives after the command. ----
+const REVIEW_TEXT = 'The disk is almost full.';
+const operationWith = (review: Record<string, unknown>) => ({ operation: {
+  id: 'op1', status: 'succeeded', commands: [{ display: 'df -h', status: 'succeeded', exit_code: 0, stdout: 'disk 91%' }],
+  analysis: { local_ai: review },
+} });
+const running = { state: 'running', message: 'running', orchestration: { run_id: 'r', state: 'running' } };
+const done = { state: 'responded', message: REVIEW_TEXT, orchestration: { run_id: 'r', mode: 'fast', reason: 'Test', models: [{ role: 'primary', model: 'm' }] } };
+
+/** ``reply`` decides each poll: a review, or 'fail' for a transient error. */
+async function runReviewedCommand(page: Page, reply: (poll: number) => Record<string, unknown> | 'fail') {
+  await boot(page);
+  await page.route('**/api/operations/op1/stream', route => route.fulfill({ status: 500, body: '' }));
+  let polls = 0;
+  await page.route('**/api/operations/op1', async route => {
+    const next = reply(polls++);
+    if (next === 'fail') await route.fulfill({ status: 503, json: { error: { message: 'busy' } } });
+    else await route.fulfill({ json: operationWith(next) });
+  });
+  await page.route('**/api/workspace/turn', route => route.fulfill({ json: {
+    explanation: 'Started', plan: { id: 'p', commands: [{ display: 'df -h' }] }, guardian: { decision: 'auto' }, operation: { id: 'op1', status: 'running' } } }));
+  const input = page.getByPlaceholder('Ask Vortex Terminal anything', { exact: false });
+  await input.fill('check disk usage'); await input.press('Enter');
+  await expect(page.getByText(/disk 91%/)).toBeVisible();
+}
+
+test('a local AI review appears in the terminal after the command', async ({ page }) => {
+  await runReviewedCommand(page, poll => (poll < 2 ? running : done));
+  await expect(page.getByText(/Local AI review is running/)).toBeVisible();
+  await expect(page.getByText(new RegExp(REVIEW_TEXT))).toBeVisible({ timeout: 15000 });
+});
+
+test('one failed status check does not lose the review', async ({ page }) => {
+  await runReviewedCommand(page, poll => (poll === 0 ? running : poll < 3 ? 'fail' : done));
+  await expect(page.getByText(new RegExp(REVIEW_TEXT))).toBeVisible({ timeout: 20000 });
+});
+
+test('a review that cannot be read is reported, not dropped', async ({ page }) => {
+  await page.clock.install();
+  await runReviewedCommand(page, poll => (poll === 0 ? running : 'fail'));
+  await expect(page.getByText(/Local AI review is running/)).toBeVisible();
+  const warning = page.getByText(/review could not be read/);
+  for (let i = 0; i < 60 && !(await warning.count()); i++) {
+    await page.clock.runFor(2000);
+    await page.waitForTimeout(50); // let the mocked response arrive
+  }
+  await expect(warning).toBeVisible();
+});
+
+test('a resumed conversation shows the saved review', async ({ page }) => {
+  await boot(page);
+  await page.route('**/api/operations/op1', route => route.fulfill({ json: operationWith(done) }));
+  await page.route('**/api/conversations/saved', route => route.fulfill({ json: { conversation: { id: 'saved' }, messages: [
+    { id: 'm2', role: 'vortex', content: 'Done', meta: { operation_id: 'op1' } }] } }));
+  await open(page, 'Conversations');
+  await history(page).getByRole('button', { name: 'Resume', exact: true }).click();
+  await expect(page.getByText(/disk 91%/)).toBeVisible();
+  await expect(page.getByText(new RegExp(REVIEW_TEXT))).toBeVisible();
+});
+
+test('a late review stays out of another conversation', async ({ page }) => {
+  let release = false;
+  let served = false;
+  await runReviewedCommand(page, () => { if (release) served = true; return release ? done : running; });
+  await open(page, 'Conversations');
+  await history(page).getByRole('button', { name: 'Resume', exact: true }).click();
+  await expect(page.getByText('Previous observed answer', { exact: true })).toBeVisible();
+  release = true;
+  await expect.poll(() => served, { timeout: 10000 }).toBe(true);
+  await page.waitForTimeout(500);
+  await expect(page.getByText(new RegExp(REVIEW_TEXT))).toHaveCount(0);
+});
+
+test('a slow answer for an earlier run does not replace the selected run', async ({ page }) => {
+  await boot(page);
+  const row = (id: string, task: string) => ({ id, mode: 'fast', task_type: task, state: 'answered', source: 'operator', started_at: '2026-12-23T00:00:00Z' });
+  const rows = [row('a', 'coding'), row('b', 'general')];
+  let release = () => {};
+  let held = false;
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  let answeredA = false;
+  await page.route('**/api/local-ai/runs**', async route => {
+    const id = new URL(route.request().url()).pathname.split('/')[4];
+    if (!id) return route.fulfill({ json: { runs: rows } });
+    if (id === 'a') { held = true; await wait; }
+    await route.fulfill({ json: { run: { ...rows.find(item => item.id === id), result: { answer: `answer of ${id}` } } } });
+    if (id === 'a') answeredA = true;
+  });
+  await open(page, 'Local AI');
+  await page.getByRole('tab', { name: 'Run', exact: true }).click();
+  await page.getByRole('button', { name: /coding/ }).click();
+  await expect.poll(() => held).toBe(true);
+  await page.getByRole('button', { name: /· general ·/ }).click();
+  await expect(page.getByText('answer of b')).toBeVisible();
+  release();
+  await expect.poll(() => answeredA).toBe(true);
+  await page.waitForTimeout(500);
+  await expect(page.getByText('answer of b')).toBeVisible();
+  await expect(page.getByText('answer of a')).toHaveCount(0);
+});

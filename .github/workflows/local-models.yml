@@ -1,0 +1,105 @@
+# Real inference with the eight registered models. Each model runs alone on its
+# own runner. Low quality scores are reported and do not fail the job: this
+# workflow shows what a model does, and never approves one for routing.
+name: Local model evaluation
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/local-models.yml
+      - scripts/benchmark_local_model.py
+      - tests/test_local_real_inference.py
+      - backend/models/evidence.py
+      - backend/models/local_*.py
+      - backend/models/ollama_client.py
+      - backend/models/orchestrator.py
+permissions:
+  contents: read
+env:
+  OLLAMA_VERSION: v0.40.25
+  OLLAMA_SHA256: 48dae470e2cf4a5d42d36dcf8a9364facef4bd277bf2a7a5e7518a9991d4ef99
+jobs:
+  evaluate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        model:
+          - qwen3:0.6b
+          - qwen2.5:0.5b
+          - gemma3:270m
+          - smollm2:360m
+          - qwen2.5-coder:0.5b
+          - hf.co/Nitishsharma9/CyberCoder-0.5B:latest
+          - FableForge-AI/nexus-security:latest
+          - stratosphere/qwen2.5-1.5b-slips-immune-risk:latest
+    env:
+      MODEL: ${{ matrix.model }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - &ollama
+        name: Install and start Ollama on loopback
+        run: |
+          curl --fail --location --silent --show-error --retry 3 "https://github.com/ollama/ollama/releases/download/$OLLAMA_VERSION/ollama-linux-amd64.tar.zst" -o "$RUNNER_TEMP/ollama.tar.zst"
+          echo "$OLLAMA_SHA256  $RUNNER_TEMP/ollama.tar.zst" | sha256sum --check
+          mkdir "$RUNNER_TEMP/ollama"
+          tar --zstd -xf "$RUNNER_TEMP/ollama.tar.zst" -C "$RUNNER_TEMP/ollama"
+          rm "$RUNNER_TEMP/ollama.tar.zst"
+          echo "$RUNNER_TEMP/ollama/bin" >> "$GITHUB_PATH"
+          OLLAMA_HOST=127.0.0.1:11434 nohup "$RUNNER_TEMP/ollama/bin/ollama" serve > "$RUNNER_TEMP/ollama.log" 2>&1 &
+          curl --fail --silent --show-error --retry 30 --retry-delay 1 --retry-connrefused http://127.0.0.1:11434/api/version
+      - name: Download the model
+        run: |
+          set -o pipefail
+          for attempt in 1 2 3; do ollama pull "$MODEL" 2>&1 | tail -c 600 && exit 0; sleep 10; done
+          echo "::error title=$MODEL::The model could not be downloaded."
+          exit 1
+      - name: Evaluate
+        run: |
+          set -o pipefail
+          python3 scripts/benchmark_local_model.py "$MODEL" 2>&1 | tee "$RUNNER_TEMP/log.txt" && status=0 || status=1
+          grep -v ' \.\.\.$' "$RUNNER_TEMP/log.txt" > "$RUNNER_TEMP/summary.txt" || true
+          { echo '```'; cat "$RUNNER_TEMP/summary.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          python3 - "$RUNNER_TEMP/summary.txt" <<'PY'
+          import os, sys
+          text = open(sys.argv[1]).read()
+          for start in range(0, min(len(text), 9000), 3000):  # an annotation holds about 4 KB
+              part = text[start:start + 3000].replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+              print('::notice title=' + os.environ['MODEL'].replace(':', '%3A').replace(',', '%2C') + '::' + part)
+          PY
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: model-report-${{ strategy.job-index }}
+          path: artifacts/local-models/
+          retention-days: 30
+  pipeline:
+    name: Orchestrator with two real models
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      VORTEX_REAL_OLLAMA: http://127.0.0.1:11434
+      VORTEX_REAL_MODEL: qwen3:0.6b
+      VORTEX_REAL_MODEL_2: qwen2.5:0.5b
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - *ollama
+      - run: ollama pull "$VORTEX_REAL_MODEL" && ollama pull "$VORTEX_REAL_MODEL_2"
+      - name: Discovery, Fast, structured output, cancel, Council
+        run: |
+          set -o pipefail
+          python3 -m unittest -v tests.test_local_real_inference 2>&1 | tee "$RUNNER_TEMP/tests.txt" && status=0 || status=1
+          python3 - "$RUNNER_TEMP/tests.txt" <<'PY'
+          import sys
+          text = open(sys.argv[1]).read()[-3500:].replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+          print('::notice title=Real orchestrator tests::' + text)
+          PY
+          exit "$status"

@@ -4,6 +4,7 @@ const { app, BrowserWindow, dialog, ipcMain, session, shell, nativeImage } = req
 const { spawn } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
+const http = require('http');
 const path = require('path');
 const { attachWindowState, registerWindowControls } = require('./window-controls');
 const {
@@ -109,14 +110,34 @@ function startSidecar() {
 async function sidecarRequest(route, options = {}) {
   const method = String(options.method || 'GET').toUpperCase();
   if (!isAllowedApiRequest(route, method)) throw new Error('sidecar route or method is not exposed to the renderer');
-  const response = await fetch(`${sidecarUrl}${route}`, {
-    method,
-    headers: { 'Content-Type': 'application/json', 'X-Vortex-Token': capability },
-    body: options.body === undefined ? undefined : JSON.stringify(options.body)
-  });
-  const payload = await response.json();
-  if (!response.ok) throw new Error(payload.error?.message || `Sidecar request failed (${response.status})`);
+  const { status, payload } = await loopbackJson(`${sidecarUrl}${route}`, method, options.body);
+  if (status < 200 || status > 299) throw new Error(payload.error?.message || `Sidecar request failed (${status})`);
   return payload;
+}
+
+// Node's fetch gives up when no headers arrive within 300 seconds. A council of
+// local models on a slow CPU can take longer, so use http, which does not.
+function loopbackJson(url, method, body) {
+  return new Promise((resolve, reject) => {
+    const data = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
+    const request = http.request(url, {
+      method,
+      headers: {
+        'Content-Type': 'application/json', 'X-Vortex-Token': capability,
+        ...(data ? { 'Content-Length': data.length } : {})
+      }
+    }, response => {
+      const chunks = [];
+      response.on('data', chunk => chunks.push(chunk));
+      response.on('error', reject);
+      response.on('end', () => {
+        try { resolve({ status: response.statusCode || 0, payload: JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') }); }
+        catch (error) { reject(error); }
+      });
+    });
+    request.on('error', reject);
+    request.end(data);
+  });
 }
 
 function openExternal(url) {

@@ -69,17 +69,19 @@ def _deps() -> SimpleNamespace:
         with _DEPS_LOCK:
             if _DEPS is None:
                 try:
-                    from models.router import advise, model_status
+                    from models import local_registry, orchestrator
+                    from models.router import model_status
                     from orchestrate import run_turn
                     from replan import evaluate_objective
                     from config import load_settings
                 except ImportError:
-                    from backend.models.router import advise, model_status
+                    from backend.models import local_registry, orchestrator
+                    from backend.models.router import model_status
                     from backend.orchestrate import run_turn
                     from backend.replan import evaluate_objective
                     from backend.config import load_settings
                 _DEPS = SimpleNamespace(
-                    advise=advise, model_status=model_status, run_turn=run_turn,
+                    advise=orchestrator.advise, orchestrated=True, has_approved=local_registry.has_approved, model_status=model_status, run_turn=run_turn,
                     evaluate_objective=evaluate_objective, load_settings=load_settings,
                 )
     return _DEPS
@@ -312,8 +314,15 @@ def _think(store: Any, run: dict[str, Any], goal: str, settings: dict[str, Any],
     context = _transcript_context(store, run["id"])
     request = f"Goal: {goal}\nProgress so far:\n{context or '(no steps yet)'}\nPropose the single next shell-groundable investigation step, or state the goal is met with evidence."
     started = time.monotonic()
+    deps = _deps()
     try:
-        result = _deps().advise(request, plan=last_plan, operation=last_op, phase="plan", settings=settings)
+        if getattr(deps, "orchestrated", False):
+            entry = _live_entry(run["id"])
+            result = deps.advise(store, request, plan=last_plan, operation=last_op, phase="plan", settings=settings,
+                                 mode=settings.get("local_ai_task_mode"), conversation_id=(run.get("config") or {}).get("conversation_id"),
+                                 task_id=run["id"], source="agent", cancel=entry["stop"] if entry else None, classify_text=goal)
+        else:
+            result = deps.advise(request, plan=last_plan, operation=last_op, phase="plan", settings=settings)
     except Exception as exc:
         return {"state": "error", "error": str(exc)[:200], "latency_ms": int((time.monotonic() - started) * 1000)}
     synthesis = result.get("synthesis") or {}
@@ -329,6 +338,7 @@ def _think(store: Any, run: dict[str, Any], goal: str, settings: dict[str, Any],
         "next_steps": [_clip(item, 500) for item in synthesis.get("next_steps") or []][:3],
         "done_claimed": bool(synthesis.get("status_alignment") == "observed-success" and not (synthesis.get("next_steps") or [])),
         "message": _clip(result.get("message"), 300),
+        "orchestration": result.get("orchestration"),
     }
 
 
@@ -713,6 +723,12 @@ def start_run(store: Any, workspace: Any, executor: Any, goal: str, *, max_steps
     deps = _deps()
     settings = dict(settings or deps.load_settings())
     preflight = model_preflight(settings)
+    if not preflight.get("ok") and getattr(deps, "orchestrated", False) and deps.has_approved(store) and settings.get("ai_enabled") is not False:
+        # A model approved in the orchestrator can think for this run. If
+        # Ollama is down, the first "think" event reports that.
+        preflight = {**preflight, "ok": True, "healthy": ["local-orchestrator"], "message": "An approved local orchestrator model will advise this run."}
+    # Agent Mode reviews each step itself; a second review would double the cost.
+    settings["local_ai_interpret"] = False
     import json
 
     run_id = secrets.token_hex(16)

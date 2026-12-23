@@ -33,7 +33,7 @@ export function ModelManagement({ gguf, runtime, catalog, llamafile, refresh, on
   const items = [...(Array.isArray(catalog.items) ? catalog.items : []), ...(Array.isArray(catalog.extras) ? catalog.extras : [])].map(asRecord);
   const downloads = asRecord(catalog.downloads);
   const install = asRecord(runtime?.install);
-  const activeStates = ['queued', 'starting', 'started', 'running', 'downloading', 'pulling'];
+  const activeStates = ['queued', 'starting', 'started', 'running', 'downloading', 'pulling', 'preparing', 'verifying', 'installing', 'cancelling'];
   const active = activeStates.includes(String(install.status)) || Object.values(downloads).some(job => activeStates.includes(String(asRecord(job).status)));
   useEffect(() => {
     if (!active) return;
