@@ -50,6 +50,13 @@ except ImportError:  # pragma: no cover
     from models.router import DEFAULT_OLLAMA, loopback_http_endpoint, ollama_status  # type: ignore
 
 try:
+    from .local_models import LOCAL_MODELS, MODEL_NAME_RE as _MODEL_RE, is_managed
+    from .ollama_client import OllamaClient, OllamaError
+except ImportError:  # pragma: no cover
+    from models.local_models import LOCAL_MODELS, MODEL_NAME_RE as _MODEL_RE, is_managed  # type: ignore
+    from models.ollama_client import OllamaClient, OllamaError  # type: ignore
+
+try:
     from ..config import load_settings, save_settings
 except ImportError:  # pragma: no cover
     from config import load_settings, save_settings  # type: ignore
@@ -59,7 +66,6 @@ try:
 except ImportError:  # pragma: no cover
     from fileio import exclusive_file_lock  # type: ignore
 
-_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+(?::[A-Za-z0-9._-]+)?$|^[A-Za-z0-9][A-Za-z0-9._-]*(?::[A-Za-z0-9._-]+)?$")
 _ROLE_SETTINGS = {
     "primary": "model_primary", "planner": "model_planner",
     "fast": "model_fast", "specialist": "model_specialist",
@@ -74,7 +80,8 @@ _MAX_RUNTIME_ARCHIVE_BYTES = 4 * 1024 ** 3
 _MAX_RUNTIME_EXTRACT_BYTES = 8 * 1024 ** 3
 _MAX_RUNTIME_MEMBERS = 8192
 _MAX_JOBS = 64
-_MAX_ACTIVE_DOWNLOADS = 2
+_MAX_QUEUED_DOWNLOADS = 8
+_ACTIVE_JOB_STATES = {"preparing", "downloading", "verifying", "cancelling"}
 
 _LOCK = threading.RLock()
 # name -> in-memory download job state (a pull or the runtime install).
@@ -87,6 +94,24 @@ _INSTALL: dict[str, Any] = {
     "checksum_verified": None, "executable_verified": None, "api_verified": None,
     "speed_bps": None, "eta_seconds": None, "started_at": None, "ended_at": None,
 }
+
+
+# Called with a public job snapshot whenever a model download ends, so the
+# local model registry can persist failures that nobody was polling for.
+_JOB_LISTENERS: list[Any] = []
+
+
+def add_job_listener(listener: Any) -> None:
+    if listener not in _JOB_LISTENERS:
+        _JOB_LISTENERS.append(listener)
+
+
+def _max_active_downloads() -> int:
+    """One large model download at a time unless the operator allows two."""
+    try:
+        return max(1, min(int(load_settings().get("local_ai_max_downloads") or 1), 2))
+    except (TypeError, ValueError):
+        return 1
 
 
 def _invalidate_router_status() -> None:
@@ -182,6 +207,12 @@ def _server_env(endpoint: str | None = None) -> dict[str, str]:
     host = parsed.hostname or _OLLAMA_HOST
     port = parsed.port or 11434
     env["OLLAMA_HOST"] = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    # Small-host limits for servers Vortex starts: one model and one request.
+    # llama-server also keeps old prompts in RAM (8 GB by default) and
+    # /api/ps does not count that, so cap it.
+    env.setdefault("OLLAMA_MAX_LOADED_MODELS", "1")
+    env.setdefault("OLLAMA_NUM_PARALLEL", "1")
+    env.setdefault("LLAMA_ARG_CACHE_RAM", "256")
     env["HOME"] = os.environ.get("HOME") or str(Path.home())
     return env
 
@@ -348,6 +379,7 @@ _APPROX_SIZES: dict[str, float] = {
     "qwen3:4b": 2.6,
     "llama3.2:3b": 2.0,
     "gemma3:4b": 3.3,
+    **{name: float(meta["disk_gb"]) for name, meta in LOCAL_MODELS.items()},
 }
 
 
@@ -481,8 +513,8 @@ def _safe_extract_targets(root: Path, members: list[tarfile.TarInfo]) -> list[ta
         target = (root / name).resolve()
         try:
             target.relative_to(root_resolved)
-        except ValueError:
-            raise RuntimeError("Archive contained an unsafe extraction path.")
+        except ValueError as exc:
+            raise RuntimeError("Archive contained an unsafe extraction path.") from exc
     return members
 
 
@@ -528,9 +560,9 @@ def _open_runtime_tar(archive: Path, asset_name: str, job: dict[str, Any]):
         proc.stdout.close()
         try:
             code = proc.wait(timeout=30)
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
             _terminate_pull_process(proc)
-            raise RuntimeError("The zstd decompressor did not finish cleanly.")
+            raise RuntimeError("The zstd decompressor did not finish cleanly.") from exc
         error = proc.stderr.read(4097) if proc.stderr is not None else b""
         if code != 0:
             raise RuntimeError("The verified Ollama archive could not be decompressed: " + redact(error.decode("utf-8", "replace")[:300]))
@@ -1123,6 +1155,8 @@ def _progress_integer(value: Any) -> int | None:
 
 
 def _model_is_reported(requested: str, installed: str) -> bool:
+    # Ollama treats names case-insensitively and may report another case.
+    requested, installed = requested.lower(), installed.lower()
     if installed == requested:
         return True
     # Ollama canonicalizes an omitted tag to (for example) `name:latest`.
@@ -1148,6 +1182,49 @@ def _terminate_pull_process(proc: subprocess.Popen) -> None:
                 pass
 
 
+def _apply_progress(job: dict[str, Any], payload: dict[str, Any]) -> bool:
+    """Fold one pull progress record into ``job``. True once Ollama reports success."""
+    raw_status = payload.get("status")
+    status = redact(str(raw_status)[:200]) if raw_status is not None else ""
+    if status:
+        job["last_status"] = status
+        job["step"] = status
+    total = _progress_integer(payload.get("total"))
+    completed = _progress_integer(payload.get("completed"))
+    digest = str(payload.get("digest") or "")
+    if total and (digest or status.startswith("downloading")):
+        # A model is several layers. Sum them, so progress does not jump back
+        # to zero when the next layer starts.
+        layers = job.setdefault("layers", {})
+        layers[digest] = (min(total, completed or 0), total)
+        downloaded = sum(item[0] for item in layers.values())
+        job["total_bytes"] = sum(item[1] for item in layers.values())
+        job["downloaded_bytes"] = downloaded
+        job["percent"] = round(min(99.0, downloaded * 100.0 / job["total_bytes"]), 1)
+        _update_rate(job)
+    elif status == "success":
+        job["percent"] = 100.0
+        return True
+    elif status == "pulling manifest" and job.get("percent", 0) < 2:
+        job["percent"] = 2.0
+    return False
+
+
+def _pull_through_api(name: str, job: dict[str, Any]) -> bool:
+    """Pull through the loopback API, whose progress is structured.
+
+    ``ollama pull`` draws a progress bar for humans; only the API reports
+    machine-readable bytes and an explicit ``success`` record.
+    """
+    saw = [False]
+
+    def progress(payload: dict[str, Any]) -> None:
+        saw[0] = _apply_progress(job, payload) or saw[0]
+
+    OllamaClient(_configured_endpoint()).pull(name, on_progress=progress, cancel=job.get("cancel_event"))
+    return saw[0]
+
+
 def _pull_worker(name: str, job: dict[str, Any]) -> None:
     proc: subprocess.Popen | None = None
     cancel_event = job.get("cancel_event")
@@ -1156,14 +1233,16 @@ def _pull_worker(name: str, job: dict[str, Any]) -> None:
         job["step"] = "Download cancelled."
         job["ended_at"] = now_iso()
         job.pop("thread", None)
+        _job_ended(job)
         return
     binary = _locate_binary()
-    if not binary:
+    if not binary and _api_version(timeout=0.8) is None:
         job["status"] = "failed"
         job["error"] = "Ollama is not installed on this host."
         job["failure_reason"] = "runtime_missing"
         job["ended_at"] = now_iso()
         job.pop("thread", None)
+        _job_ended(job)
         return
     env = _server_env()
     try:
@@ -1172,57 +1251,53 @@ def _pull_worker(name: str, job: dict[str, Any]) -> None:
             _check_storage(approx + 0.5, f"model {name}")
         if cancel_event is not None and cancel_event.is_set():
             raise InterruptedError("Model download cancelled before launch")
-        proc = subprocess.Popen(  # noqa: S603 - name validated by _MODEL_RE; shell=False
-            [binary, "pull", name], stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-            env=env, start_new_session=True, close_fds=True,
-        )
-        with _LOCK:
-            job["pid"] = proc.pid
-            job["proc"] = proc
-        if cancel_event is not None and cancel_event.is_set():
-            _terminate_pull_process(proc)
-        job["started_mono"] = time.monotonic()
-        job["status"] = "downloading"
         saw_success = False
-        while proc.stderr is not None:
-            line = proc.stderr.readline(65537)
-            if not line:
-                break
-            if cancel_event is not None and cancel_event.is_set():
-                break
-            payload = _parse_progress_line(line)
-            if not payload:
-                continue
-            raw_status = payload.get("status")
-            status = redact(str(raw_status)[:200]) if raw_status is not None else ""
-            if status:
-                job["last_status"] = status
-            total = _progress_integer(payload.get("total"))
-            completed = _progress_integer(payload.get("completed"))
-            if status.startswith("downloading") and total:
-                downloaded = min(total, completed or 0)
-                job["total_bytes"] = total
-                job["downloaded_bytes"] = downloaded
-                job["percent"] = round(min(99.0, downloaded * 100.0 / total), 1)
-                _update_rate(job)
-            elif status == "success":
-                saw_success = True
-                job["percent"] = 100.0
-            elif status == "pulling manifest" and job.get("percent", 0) < 2:
-                job["percent"] = 2.0
-        if cancel_event is not None and cancel_event.is_set():
-            _terminate_pull_process(proc)
-        else:
+        through_api = _api_version(timeout=0.8) is not None
+        if through_api:
+            job["started_mono"] = time.monotonic()
+            job["status"] = "downloading"
             try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired as exc:
+                saw_success = _pull_through_api(name, job)
+            except OllamaError as exc:
+                if exc.kind != "cancelled":
+                    raise RuntimeError(exc.detail) from exc
+        elif not binary:
+            raise RuntimeError("Ollama stopped before the download could start.")
+        else:
+            proc = subprocess.Popen(  # noqa: S603 - name validated by _MODEL_RE; shell=False
+                [binary, "pull", name], stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                env=env, start_new_session=True, close_fds=True,
+            )
+            with _LOCK:
+                job["pid"] = proc.pid
+                job["proc"] = proc
+            if cancel_event is not None and cancel_event.is_set():
                 _terminate_pull_process(proc)
-                raise RuntimeError("Ollama closed its progress stream but did not exit.") from exc
+            job["started_mono"] = time.monotonic()
+            job["status"] = "downloading"
+            while proc.stderr is not None:
+                line = proc.stderr.readline(65537)
+                if not line:
+                    break
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                payload = _parse_progress_line(line)
+                if not payload:
+                    continue
+                saw_success = _apply_progress(job, payload) or saw_success
+            if cancel_event is not None and cancel_event.is_set():
+                _terminate_pull_process(proc)
+            else:
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired as exc:
+                    _terminate_pull_process(proc)
+                    raise RuntimeError("Ollama closed its progress stream but did not exit.") from exc
         if cancel_event is not None and cancel_event.is_set():
             job["status"] = "cancelled"
             job["step"] = "Download cancelled."
-        elif not saw_success or proc.returncode != 0:
+        elif not saw_success or (proc is not None and proc.returncode != 0):
             job["status"] = "failed"
             job["error"] = str(job.get("last_status") or "ollama pull failed")[:300]
             job["failure_reason"] = "pull_failed"
@@ -1282,12 +1357,41 @@ def _pull_worker(name: str, job: dict[str, Any]) -> None:
         job.pop("pid", None)
         job.pop("proc", None)
         job.pop("thread", None)
+        job.pop("layers", None)
+        _job_ended(job)
+
+
+def _job_ended(job: dict[str, Any]) -> None:
+    for listener in list(_JOB_LISTENERS):
+        try:
+            listener(_public_job(job))
+        except Exception:  # a registry write must never break a download
+            pass
+    _start_queued()
+
+
+def _launch_job(name: str, job: dict[str, Any]) -> None:
+    thread = threading.Thread(target=_pull_worker, args=(name, job), name=f"vortex-ollama-pull-{name[:16]}", daemon=True)
+    job["thread"] = thread
+    thread.start()
+
+
+def _start_queued() -> None:
+    """Start the oldest queued download when a slot is free."""
+    with _LOCK:
+        if sum(1 for item in _JOBS.values() if item.get("status") in _ACTIVE_JOB_STATES) >= _max_active_downloads():
+            return
+        name, job = next(((key, item) for key, item in _JOBS.items() if item.get("status") == "queued"), (None, None))
+        if name is None or job is None:
+            return
+        job.update({"status": "preparing", "step": "Preparing download…", "started_at": now_iso()})
+    _launch_job(name, job)
 
 
 def _public_job(job: dict[str, Any]) -> dict[str, Any]:
     """Return an atomic JSON-safe snapshot without live process objects."""
     snapshot = job.copy()
-    return {key: value for key, value in snapshot.items() if key not in {"cancel_event", "started_mono", "pid", "thread", "proc"}}
+    return {key: value for key, value in snapshot.items() if key not in {"cancel_event", "started_mono", "pid", "thread", "proc", "layers"}}
 
 
 def _prune_jobs_locked() -> None:
@@ -1299,46 +1403,50 @@ def _prune_jobs_locked() -> None:
             _JOBS.pop(old_name, None)
 
 
-def pull_model(name: str, role: str | None = None) -> dict[str, Any]:
+def pull_model(name: str, role: str | None = None, *, queue: bool = False) -> dict[str, Any]:
+    """Start one verified download. ``queue`` waits for a free slot instead of failing."""
     name = (name or "").strip()
     if not name or len(name) > 160 or not _MODEL_RE.fullmatch(name):
-        raise ValueError("model name must look like `model`, `model:tag`, or `namespace/model:tag`")
+        raise ValueError("model name must look like `model`, `model:tag`, `namespace/model:tag`, or `host/namespace/model:tag`")
     role = (role or "none").strip().lower()
     if role != "none" and role not in _ROLE_SETTINGS:
         raise ValueError("model role must be primary, planner, fast, specialist, or none")
     if _offline():
         raise PolicyError("Offline mode blocks model downloads. Disable offline mode to download models.")
     binary = _locate_binary()
-    if not binary:
+    if not binary and _api_version(timeout=0.8) is None:  # the API alone can pull
         raise PolicyError("Ollama is not installed on this host. Install Ollama before downloading models.")
     with _LOCK:
         if name in _REMOVING:
             raise PolicyError("This model is being removed; retry after removal finishes.")
         existing = _JOBS.get(name)
-        if existing and existing.get("status") in {"preparing", "downloading", "verifying", "cancelling"}:
+        if existing and existing.get("status") in _ACTIVE_JOB_STATES | {"queued"}:
             if role != "none" and existing.get("requested_role") not in (None, "none", role):
                 raise PolicyError("This model download already has a different pending advisory role.")
             if role != "none" and existing.get("requested_role") in (None, "none"):
                 existing["requested_role"] = role
                 existing["preference_state"] = "pending_verification"
             return _public_job(existing)
-        active_states = {"preparing", "downloading", "verifying", "cancelling"}
-        if sum(1 for item in _JOBS.values() if item.get("status") in active_states) >= _MAX_ACTIVE_DOWNLOADS:
-            raise PolicyError("Two model downloads are already active; wait for one to finish or cancel it.")
+        full = sum(1 for item in _JOBS.values() if item.get("status") in _ACTIVE_JOB_STATES) >= _max_active_downloads()
+        if full and not queue:
+            raise PolicyError("A model download is already active; wait for it to finish, cancel it, or queue this one.")
+        if full and sum(1 for item in _JOBS.values() if item.get("status") == "queued") >= _MAX_QUEUED_DOWNLOADS:
+            raise PolicyError(f"Too many model downloads are already queued (limit {_MAX_QUEUED_DOWNLOADS}); wait for one to finish or cancel one.")
         _prune_jobs_locked()
         if len(_JOBS) >= _MAX_JOBS and name not in _JOBS:
             raise PolicyError("The model download history is full; retry after active jobs finish.")
         job = {
-            "name": name, "status": "preparing", "percent": 0.0, "downloaded_bytes": 0,
-            "total_bytes": None, "last_status": "preparing", "step": "Preparing download…",
+            "name": name, "status": "queued" if full else "preparing", "percent": 0.0, "downloaded_bytes": 0,
+            "total_bytes": None, "last_status": "queued" if full else "preparing",
+            "step": "Waiting for the active download to finish." if full else "Preparing download…",
             "error": None, "failure_reason": None, "speed_bps": None, "eta_seconds": None,
             "requested_role": role, "preference_state": "pending_verification" if role != "none" else "download_only",
             "started_at": now_iso(), "ended_at": None, "cancel_event": threading.Event(),
         }
+        _JOBS.pop(name, None)  # re-insert last, so a retry queues behind earlier requests
         _JOBS[name] = job
-    thread = threading.Thread(target=_pull_worker, args=(name, job), name=f"vortex-ollama-pull-{name[:16]}", daemon=True)
-    job["thread"] = thread
-    thread.start()
+    if not full:
+        _launch_job(name, job)
     return _public_job(job)
 
 
@@ -1346,6 +1454,9 @@ def cancel_download(name: str) -> dict[str, Any]:
     name = (name or "").strip()
     with _LOCK:
         job = _JOBS.get(name)
+        if job and job.get("status") == "queued":
+            job.update({"status": "cancelled", "step": "Removed from the download queue.", "ended_at": now_iso()})
+            return {"name": name, "status": "cancelled", "cancelled": True}
         if not job or job.get("status") not in {"preparing", "downloading", "verifying"}:
             return {"name": name, "status": job.get("status") if job else "not_found", "cancelled": False}
         job["cancel_event"].set()
@@ -1368,7 +1479,7 @@ def remove_model(name: str) -> dict[str, Any]:
         raise PolicyError("Ollama is not installed on this host.")
     with _LOCK:
         job = _JOBS.get(name)
-        if job and job.get("status") in {"preparing", "downloading", "verifying", "cancelling"}:
+        if job and job.get("status") in _ACTIVE_JOB_STATES | {"queued"}:
             raise PolicyError("This model is downloading; cancel it before removing.")
         if name in _REMOVING:
             raise PolicyError("This model is already being removed.")
@@ -1410,7 +1521,10 @@ def routing_preferences(status: dict[str, Any] | None = None, settings: dict[str
         exact = next((name for name in installed if name == configured), None)
         if exact is None and configured and ":" not in configured.rsplit("/", 1)[-1]:
             exact = next((name for name in installed if _model_is_reported(configured, name)), None)
-        resolved = exact or next((name for name in installed if _model_family(name) == _model_family(configured)), None)
+        # The orchestrated models are exact identities: a small specialist must
+        # never answer in place of a larger same-family model.
+        resolved = exact or next((name for name in installed if not is_managed(name)
+                                  and _model_family(name) == _model_family(configured)), None)
         preferences[role] = {
             "setting": setting,
             "configured": configured,
@@ -1457,7 +1571,7 @@ def catalog(status: dict[str, Any] | None = None, settings: dict[str, Any] | Non
 
     items: list[dict[str, Any]] = []
     for canonical_name, meta in MODEL_CATALOG.items():
-        family_matches = sorted(n for n in installed_names if n.startswith(meta["family"] + ":"))
+        family_matches = sorted(n for n in installed_names if n.startswith(meta["family"] + ":") and not is_managed(n))
         installed = canonical_name in installed_names or bool(family_matches)
         installed_name = canonical_name if canonical_name in installed_names else (family_matches[0] if family_matches else None)
         job = live_jobs.get(canonical_name)
@@ -1532,7 +1646,7 @@ def activate_gguf(filename: str, role: str) -> dict[str, Any]:
                 from backend.models.gguf import scan as gguf_scan  # type: ignore
         found = gguf_scan(load_settings().get("models_dir"))
     except Exception as exc:
-        raise PolicyError(f"GGUF scan failed: {str(exc)[:160]}")
+        raise PolicyError(f"GGUF scan failed: {str(exc)[:160]}") from exc
     entry = next((item for item in (found.get("valid_files") or []) if item.get("name") == filename), None)
     if entry is None:
         raise PolicyError("The requested GGUF file was not found or failed validation on this host.")
@@ -1559,6 +1673,9 @@ def shutdown(timeout: float = 5.0) -> None:
     """Cancel, terminate, and join every managed install/download worker."""
     timeout = max(0.2, min(float(timeout), 30.0))
     with _LOCK:
+        for queued in _JOBS.values():
+            if queued.get("status") == "queued":
+                queued.update({"status": "cancelled", "step": "Vortex Terminal is shutting down."})
         jobs = list(_JOBS.values())
         install_event = _INSTALL.get("cancel_event")
         install_thread = _INSTALL.get("thread")

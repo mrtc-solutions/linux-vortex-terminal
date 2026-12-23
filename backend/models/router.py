@@ -9,7 +9,6 @@ from __future__ import annotations
 import copy
 import json
 import os
-import re
 import time
 import urllib.error
 import urllib.parse
@@ -17,6 +16,13 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
+
+try:
+    from .local_models import MODEL_NAME_RE as _MODEL_NAME_RE, is_managed
+    from .ollama_client import GATE, OllamaError
+except ImportError:  # pragma: no cover - direct module import
+    from models.local_models import MODEL_NAME_RE as _MODEL_NAME_RE, is_managed  # type: ignore
+    from models.ollama_client import GATE, OllamaError  # type: ignore
 
 DEFAULT_OLLAMA = "http://127.0.0.1:11434"
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -68,7 +74,6 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
 }
 _STATUS_CACHE: dict[str, Any] = {"at": 0.0, "key": None, "value": None}
 _STATUS_TTL_SECONDS = 5.0
-_MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+(?::[A-Za-z0-9._-]+)?$|^[A-Za-z0-9][A-Za-z0-9._-]*(?::[A-Za-z0-9._-]+)?$")
 _MAX_OLLAMA_STATUS_BYTES = 2 * 1024 * 1024
 _MAX_OLLAMA_CHAT_BYTES = 4 * 1024 * 1024
 
@@ -297,7 +302,8 @@ def _candidate_catalog(installed_models: list[dict[str, Any]]) -> tuple[list[dic
         found_name = None
         family = meta["family"]
         for normalized, raw in normalized_lookup.items():
-            if normalized == _normalize_model_key(canonical_name) or normalized.startswith(_normalize_model_key(family) + ":"):
+            if normalized == _normalize_model_key(canonical_name) or (
+                    normalized.startswith(_normalize_model_key(family) + ":") and not is_managed(raw)):
                 found_name = raw
                 matched_normalized.add(normalized)
                 break
@@ -649,7 +655,7 @@ def _pick_available(name: str | None, available: list[str]) -> str | None:
         if _normalize_model_key(item) == wanted:
             return item
     for item in available:
-        if _model_family(_normalize_model_key(item)) == wanted_family:
+        if not is_managed(item) and _model_family(_normalize_model_key(item)) == wanted_family:
             return item
     return None
 
@@ -757,6 +763,12 @@ def choose_route(request: str, plan: dict[str, Any] | None = None, operation: di
             available.append(name)
     if not available:
         available = [str(item.get("name")) for item in (local.get("models") or []) if item.get("name")][:4]
+    # The orchestrated models are selected only by ``models.orchestrator``,
+    # which requires a validated capability and operator approval. This route
+    # may use one only when the operator explicitly assigned that exact tag.
+    assigned = {_normalize_model_key(str(settings.get(key) or ""))
+                for key in ("model_primary", "model_planner", "model_fast", "model_specialist")}
+    available = [name for name in available if not is_managed(name) or _normalize_model_key(name) in assigned]
     complex_task = phase in {"interpret", "report", "verify", "plan"}
     if (plan or {}).get("risk") == "high" or (plan or {}).get("kind") in {"authorized_engagement", "package_operation", "systemd_mutation", "ssh_diagnostics"}:
         complex_task = True
@@ -983,7 +995,11 @@ def _coerce_reply(text: str, role: str, model: str) -> dict[str, Any]:
 
 def _chat(endpoint: str, model: str, body: dict[str, Any], timeout: int) -> dict[str, Any]:
     started = time.monotonic()
-    payload = _ollama_json(endpoint, "/api/chat", method="POST", body=body, timeout=float(timeout))
+    try:
+        with GATE.slot(model, wait_seconds=float(timeout)):  # one local inference at a time
+            payload = _ollama_json(endpoint, "/api/chat", method="POST", body=body, timeout=float(timeout))
+    except OllamaError as exc:
+        raise TimeoutError(exc.detail) from exc
     elapsed = int((time.monotonic() - started) * 1000)
     message = payload.get("message") or {}
     content = message.get("content") if isinstance(message, dict) else None

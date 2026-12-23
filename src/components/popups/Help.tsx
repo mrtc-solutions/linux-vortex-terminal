@@ -48,6 +48,7 @@ export const Help: React.FC<HelpProps> = ({ onOpenPopup }) => {
           <Row keys="dependencies" what="Open present + missing host tools, engines, and local LLM files. Refresh after a locate error." />
           <Row keys="models · system" what="Open local-AI models or system health." />
           <Row keys="history · memory" what="Open conversations or durable memory." />
+          <Row keys="localai" what="Local models, modes, timeline, and configuration. Start a line with @fast, @specialist, or @council to choose the mode once." />
           <Row keys="settings · aiops" what="Open policy settings or the AI Ops advisory trace." />
           <Row keys="launcher" what="Open the Vortex Terminal start menu." />
           <Row keys="about" what="Open About: version, MIT license, Android APK and Linux DEB downloads." />

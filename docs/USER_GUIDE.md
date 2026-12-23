@@ -186,6 +186,7 @@ Guardian, and the typed executor remain authoritative.
   `Llama-3.2-3B-Instruct-Q4_K_M.gguf` (fast/conversation) and
   `Qwen2.5-3B-Instruct-Q4_K_M.gguf` (planner/analysis). Tuned for 8 GB RAM /
   ~2 GHz CPU (one resident model, 2048 ctx). See `docs/LOCAL_GGUF.md`.
+  For small Ollama models and their modes, see `docs/LOCAL_AI_ORCHESTRATOR.md`.
 - **Secondary:** Ollama loopback pool, default endpoint
   `http://127.0.0.1:11434` (clamped to loopback-only settings).
   Recommended pool: `phi4-mini:3.8b`, `qwen3:4b`, `llama3.2:3b`;

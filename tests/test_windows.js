@@ -138,6 +138,16 @@ assert.strictEqual(
 
 const sidecar = 'http://127.0.0.1:8765';
 assert.strictEqual(isAllowedApiRequest('/api/health', 'GET'), true);
+// The desktop shell must expose every route the Local AI window uses.
+const localRun = 'a'.repeat(32);
+for (const route of ['', '/runs', '/environment', `/runs/${localRun}`]) {
+  assert.strictEqual(isAllowedApiRequest(`/api/local-ai${route}`, 'GET'), true, route);
+}
+for (const action of ['runs', 'explain', 'cancel', 'session-mode', 'pull', 'load', 'unload', 'benchmark', 'benchmark/cancel', 'approve', 'enable']) {
+  assert.strictEqual(isAllowedApiRequest(`/api/local-ai/${action}`, 'POST'), true, action);
+}
+assert.strictEqual(isAllowedApiRequest('/api/local-ai/execute', 'POST'), false);
+assert.strictEqual(isAllowedApiRequest('/api/local-ai/runs/not-an-id', 'GET'), false);
 assert.strictEqual(isAllowedApiRequest('/api/settings', 'POST'), true);
 assert.strictEqual(isAllowedApiRequest('/api/dependencies/plan', 'POST'), true);
 assert.strictEqual(isAllowedApiRequest('/api/ollama/install/cancel', 'POST'), true);
@@ -247,4 +257,39 @@ let changedState = null;
 exposed.vortexWindow.onStateChange(state => { changedState = state; });
 listeners.get('vortex-window-state')(null, { maximized: true, minimizable: true, maximizable: true, closable: true });
 assert.strictEqual(changedState.maximized, true);
-console.log('window control tests: PASS');
+
+// Test bounded loopbackJson helper (request cap, response cap, timeout, loopback-only).
+const http = require('http');
+const { loopbackJson } = require('../desktop/security');
+(async () => {
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/ok') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    } else if (req.url === '/huge') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.write('x'.repeat(2048));
+      res.end();
+    } else if (req.url === '/hang') {
+      // Intentionally never respond.
+    }
+  });
+  await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  try {
+    const ok = await loopbackJson(`${base}/ok`, 'GET', undefined, { headers: { 'X-Vortex-Token': 'abc' } });
+    assert.strictEqual(ok.status, 200);
+    assert.deepStrictEqual(ok.payload, { ok: true });
+
+    await assert.rejects(() => loopbackJson('http://example.com/ok', 'GET'), /loopback/i);
+    await assert.rejects(() => loopbackJson(`${base}/ok`, 'POST', { pad: 'a'.repeat(512) }, { maxRequestBytes: 64 }), /request body exceeds/i);
+    await assert.rejects(() => loopbackJson(`${base}/huge`, 'GET', undefined, { maxResponseBytes: 512 }), /response exceeds/i);
+    await assert.rejects(() => loopbackJson(`${base}/hang`, 'GET', undefined, { timeoutMs: 120 }), /timed out/i);
+  } finally {
+    srv.close();
+  }
+  console.log('window control tests: PASS');
+})().catch(error => {
+  console.error(error);
+  process.exit(1);
+});

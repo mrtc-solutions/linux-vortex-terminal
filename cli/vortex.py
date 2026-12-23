@@ -58,7 +58,19 @@ def wait_operation(store, manager, op_id):
                     worker = manager.threads.get(op_id)
                 if worker and worker is not threading.current_thread():
                     worker.join(timeout=10)
-                return store.get_operation(op_id) or op
+                op = store.get_operation(op_id) or op
+                # A local model may still be reviewing the output. It runs in
+                # this process, so exiting now would lose the review.
+                if (((op.get('analysis') or {}).get('local_ai') or {}).get('state')) == 'running':
+                    print('Command finished. Waiting for the local AI review; press Ctrl+C to skip it.', file=sys.stderr)
+                    try:
+                        while (((op.get('analysis') or {}).get('local_ai') or {}).get('state')) == 'running':
+                            time.sleep(.3)
+                            op = store.get_operation(op_id) or op
+                    except KeyboardInterrupt:
+                        from backend.models import orchestrator
+                        orchestrator.cancel_run(store=store)
+                return op
             time.sleep(.15)
     except KeyboardInterrupt:
         manager.cancel(op_id)

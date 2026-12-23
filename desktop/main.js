@@ -7,11 +7,15 @@ const fs = require('fs');
 const path = require('path');
 const { attachWindowState, registerWindowControls } = require('./window-controls');
 const {
+  MAX_IPC_BODY_BYTES,
+  MAX_IPC_RESPONSE_BYTES,
+  SIDECAR_REQUEST_TIMEOUT_MS,
   isAllowedApiRequest,
   isAllowedRendererRequest,
   isDirectRendererRequest,
   isExternalWebUrl,
   isSidecarDownloadUrl,
+  loopbackJson,
   parseBootInfo,
   sameSidecarUrl
 } = require('./security');
@@ -23,7 +27,6 @@ if (process.platform !== 'linux') {
 const SIDECAR_BOOT_TIMEOUT_MS = 15000;
 const SIDECAR_BOOT_OUTPUT_LIMIT = 64 * 1024;
 const SIDECAR_STOP_TIMEOUT_MS = 10000;
-const MAX_IPC_BODY_BYTES = 2 * 1024 * 1024;
 const STRIPPED_SIDECAR_ENV = [
   'VORTEX_SIDECAR_TOKEN',
   'LD_PRELOAD',
@@ -145,20 +148,16 @@ function startSidecar() {
 async function sidecarRequest(route, options = {}) {
   const method = String(options.method || 'GET').toUpperCase();
   if (!isAllowedApiRequest(route, method)) throw new Error('sidecar route or method is not exposed to the renderer');
-  let encodedBody;
-  if (options.body !== undefined) {
-    encodedBody = JSON.stringify(options.body);
-    if (typeof encodedBody !== 'string' || Buffer.byteLength(encodedBody, 'utf8') > MAX_IPC_BODY_BYTES) {
-      throw new Error('IPC request body exceeds the safety limit');
-    }
-  }
-  const response = await fetch(`${sidecarUrl}${route}`, {
-    method,
-    headers: { 'Content-Type': 'application/json', 'X-Vortex-Token': capability },
-    body: encodedBody
+  // Node's fetch gives up when no headers arrive within 300 seconds. A council
+  // of local models on a slow CPU can take longer, so loopbackJson uses http
+  // with explicit request/response byte limits and a bounded overall timeout.
+  const { status, payload } = await loopbackJson(`${sidecarUrl}${route}`, method, options.body, {
+    headers: { 'X-Vortex-Token': capability },
+    maxRequestBytes: MAX_IPC_BODY_BYTES,
+    maxResponseBytes: MAX_IPC_RESPONSE_BYTES,
+    timeoutMs: SIDECAR_REQUEST_TIMEOUT_MS
   });
-  const payload = await response.json();
-  if (!response.ok) throw new Error(payload.error?.message || `Sidecar request failed (${response.status})`);
+  if (status < 200 || status > 299) throw new Error(payload.error?.message || `Sidecar request failed (${status})`);
   return payload;
 }
 

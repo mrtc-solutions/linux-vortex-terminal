@@ -145,6 +145,9 @@ approval. One run at a time, with a stable repeat-guard, stop/resume, SSE
 transcript streaming (`/api/agent/*`), and an honest `needs_model` refusal
 when no local model is healthy. See `docs/AGENT_MODE.md`.
 
+Small local models with Fast, Specialist and Council modes are described in
+`docs/LOCAL_AI_ORCHESTRATOR.md`.
+
 ---
 
 ## Remote Desktop (VNC / RFB, local runtime only)

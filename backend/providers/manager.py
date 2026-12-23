@@ -25,6 +25,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
 from typing import Any
 
 try:
@@ -43,6 +44,13 @@ except ImportError:  # direct module import (backend on sys.path)
         from backend.providers import keys as _keys  # type: ignore
         from backend.providers import policy as _policy  # type: ignore
         from backend.providers.registry import registry as _registry  # type: ignore
+
+try:
+    from models.local_models import is_managed
+    from models.ollama_client import GATE, OllamaError
+except ImportError:
+    from backend.models.local_models import is_managed  # type: ignore
+    from backend.models.ollama_client import GATE, OllamaError  # type: ignore
 
 _MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 _CHAT_MAX_CHARS = 24000
@@ -117,6 +125,17 @@ def local_generation_options(ram_mb: int | None = None, cpu_count: int | None = 
     if ram_mb is None and cpu_count is None:
         _LOCAL_OPTIONS_CACHE.update(options)
     return dict(options)
+
+
+@contextmanager
+def _local_slot(model: str, timeout: float):
+    """Share the process-wide one-inference-at-a-time gate with the orchestrator."""
+    try:
+        with GATE.slot(model, wait_seconds=timeout):
+            yield
+    except OllamaError as exc:
+        raise ProviderError("timeout", exc.detail) from exc
+
 
 COOLDOWN_SECONDS = {
     "rate_limited": 120,
@@ -511,7 +530,7 @@ class ProviderManager:
                 continue
             pricing = item.get("pricing") if isinstance(item.get("pricing"), dict) else {}
 
-            def _price(key: str) -> float | None:
+            def _price(key: str, pricing: dict[str, Any] = pricing) -> float | None:
                 raw = pricing.get(key)
                 try:
                     return float(raw)
@@ -642,7 +661,9 @@ class ProviderManager:
         result["latency_ms"] = int((time.monotonic() - started) * 1000)
         exact = model in names
         family = model.split(":", 1)[0]
-        family_match = next((name for name in names if name.split(":", 1)[0] == family), None)
+        # An orchestrated model (e.g. qwen2.5:0.5b) never stands in for the
+        # configured one just because the family name matches.
+        family_match = next((name for name in names if name.split(":", 1)[0] == family and not is_managed(name)), None)
         if not exact and not family_match:
             result.update({
                 "state": "model_missing",
@@ -691,10 +712,12 @@ class ProviderManager:
         model = str(status.get("effective_model") or status.get("model"))
         started = time.monotonic()
         try:
-            _http_json(base + "/api/generate", method="POST",
-                       body={"model": model, "prompt": "", "keep_alive": _local_keep_alive(settings),
-                             "options": local_generation_options()},
-                       timeout=float(settings.get("local_chat_timeout_seconds") or _DEFAULT_LOCAL_TIMEOUT))
+            limit = float(settings.get("local_chat_timeout_seconds") or _DEFAULT_LOCAL_TIMEOUT)
+            with _local_slot(model, limit):
+                _http_json(base + "/api/generate", method="POST",
+                           body={"model": model, "prompt": "", "keep_alive": _local_keep_alive(settings),
+                                 "options": local_generation_options()},
+                           timeout=limit)
             latency = int((time.monotonic() - started) * 1000)
             self._record_success("ollama-local", latency)
             return {**status, "state": "ready", "warm": True, "warmup_ms": latency,
@@ -759,13 +782,14 @@ class ProviderManager:
             # Reserve the reply budget plus template overhead; ~4 chars/token.
             budget = max(2000, (int(num_ctx) - int(options.get("num_predict") or 0) - 64) * 4)
             messages = _fit_messages(messages, budget)
-        status, payload = _http_json(base + "/api/chat", method="POST", body={
-            "model": model,
-            "messages": messages,
-            "stream": False,
-            "keep_alive": _local_keep_alive(settings),
-            "options": options,
-        }, timeout=timeout)
+        with _local_slot(model, timeout):
+            status, payload = _http_json(base + "/api/chat", method="POST", body={
+                "model": model,
+                "messages": messages,
+                "stream": False,
+                "keep_alive": _local_keep_alive(settings),
+                "options": options,
+            }, timeout=timeout)
         if not isinstance(payload, dict):
             raise ProviderError("provider_error", "unexpected Ollama response shape")
         content = ((payload.get("message") or {}).get("content") or "").strip()
@@ -1140,7 +1164,7 @@ class ProviderManager:
 
     def health_check(self, provider_id: str, settings: dict[str, Any] | None = None) -> dict[str, Any]:
         settings = settings or {}
-        definition = self._definition(provider_id)
+        self._definition(provider_id)  # rejects an unknown provider
         started = time.monotonic()
         result: dict[str, Any] = {"provider": provider_id, "checked_at": _now_iso()}
         if provider_id == "ollama-local":

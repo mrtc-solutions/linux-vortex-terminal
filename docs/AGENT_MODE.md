@@ -67,6 +67,13 @@ files, or install Ollama → pull a catalog model → start the service. The
 Agent Mode UI offers a one-click jump to Models. Nothing is downloaded
 automatically and no text is ever fabricated in place of a model.
 
+## Local AI modes
+
+A run accepts `ai_mode` (`auto`, `fast`, `specialist`, `council`); without it the
+session or default mode applies. Each step gets one review, and the transcript
+shows the mode, its reason, the models and any fallback. A council on a slow CPU
+uses part of the run's time budget. See `LOCAL_AI_ORCHESTRATOR.md`.
+
 ## API
 
 - `POST /api/agent/runs` `{goal, max_steps?, cwd?, engagement_id?, conversation_id?, offline?}` → `202 {run, preflight}`

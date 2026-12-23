@@ -2,6 +2,46 @@
 
 ## Unreleased
 
+- Added a local AI orchestrator for eight small Ollama models with Auto, Fast,
+  Specialist and Council modes, evidence packets, response validation,
+  benchmarks and operator approval. See `docs/LOCAL_AI_ORCHESTRATOR.md`.
+- Local inference is serialised, and memory is checked before a model is loaded.
+- Model downloads run one at a time by default and show progress for all layers.
+- Health and dashboard checks no longer run a model, which could make the
+  terminal report the sidecar as unreachable at startup.
+- Audit fixes for the orchestrator: the desktop app now permits its API routes
+  and waits longer than five minutes for a slow answer; secret-like text no
+  longer breaks a reply; evidence cannot imitate the packet markers; a one-word
+  quote no longer counts as support; reviews interrupted by a restart are
+  closed; the one-shot CLI waits for its review; destructive commands and
+  invented links in a reply are flagged.
+- Fixed local AI reviews that could disappear from the terminal: one failed
+  status check dropped the review, a reopened conversation did not restore it,
+  and a late review could appear in another conversation. The terminal now shows
+  that a review is running, and reports one that it cannot read.
+- Second audit: deeply nested or oversized replies and invalid Unicode are
+  rejected instead of raising an error; evidence cannot imitate packet markers in
+  the middle of a line or a task line; more destructive command forms are
+  flagged; waiting for another model no longer counts as a model's time limit or
+  lowers its score; a locked database no longer leaves a run active; a benchmark
+  case that is too slow fails instead of aborting the benchmark; a slow answer no
+  longer replaces the run selected in the Local AI window.
+- Fixes found by running the real models: a coding specialist returns code
+  instead of being forced into a findings form; models are told which categories
+  and severities exist, instead of seeing only `benign`; an exact quote of
+  repetitive log lines is no longer rejected as repetition; a model that Ollama
+  stops for looping counts as a bad reply, not as an outage; the labels in
+  "classify as one of: A, B" are no longer moved into the evidence that models
+  are told not to obey; replies hold at most three findings, so fewer are cut
+  off. The benchmark suite
+  is now `vortex-local-2`.
+- The AI operations stream releases its server thread when the window closes,
+  instead of up to 20 seconds later.
+- Added the `Local model evaluation` workflow, which runs each registered model
+  with real inference. It approves nothing.
+- Added `scripts/benchmark_local_model.py`, `docs/LOCAL_MODEL_EVALUATION.md` and
+  `docs/DESKTOP_VALIDATION.md`.
+
 - **Feature: Real dual-runtime architecture — `LOCAL_LINUX` + `WEB_CLOUD` (Vercel).**
   Vortex is now one product with two honest runtimes:
   - `backend/runtime_capabilities.py` — `RuntimeCapabilityManager` reporting the

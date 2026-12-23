@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from backend.arbitration import (
@@ -26,13 +27,9 @@ from backend.arbitration import (
     CandidateNormalizer,
     HistoricalCandidateRetriever,
     HistoricalCandidateScorer,
-    arbitrate_turn,
     compute_lexical_similarity,
 )
 from backend.arbitration.types import (
-    ArbitrationResult,
-    CandidateScores,
-    NormalizedCandidate,
     Provenance,
 )
 from backend.conversation import classify, respond
@@ -199,8 +196,9 @@ class HistoricalArbitrationTests(unittest.TestCase):
     def test_d_stale_history_penalized(self) -> None:
         """Test D: Freshness decay reduces score of old volatile API answers."""
         request = "How to call provider API"
-        old_time = "2024-01-01T00:00:00.000+00:00"
-        fresh_time = "2026-10-04T00:00:00.000+00:00"
+        # Relative to now: a fixed "fresh" date becomes stale as time passes.
+        old_time = (datetime.now(timezone.utc) - timedelta(days=900)).isoformat()
+        fresh_time = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
 
         old_cand = self.normalizer.normalize_historical(
             request,

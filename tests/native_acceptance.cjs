@@ -38,6 +38,20 @@ function requireRealElectronBinary() {
     const ipc = (route, options) => page.evaluate(async ({ route, options }) => window.vortexApi.request(route, options), { route, options });
     assert.ok((await ipc('/api/system/health')).health);
     await assert.rejects(() => ipc('/api/not-an-allowed-route'));
+    // Local AI over real IPC. No Ollama runs here: the app must say so plainly.
+    const { local_ai: localAi } = await ipc('/api/local-ai');
+    assert.equal(localAi.models.length, 8);
+    assert.ok(localAi.models.every(model => !model.available && !model.approved));
+    const post = (route, body) => ipc(route, { method: 'POST', body });
+    const { run } = await post('/api/local-ai/runs', { request: 'hello', ai_mode: 'fast' });
+    await expect.poll(async () => (await ipc('/api/local-ai/runs/' + run.id)).run.state, { timeout: 20000 }).toMatch(/^(failed|unavailable|no_\w+)$/);
+    await assert.rejects(() => post('/api/local-ai/approve', { name: 'qwen3:0.6b', value: true }));
+    await assert.rejects(() => ipc('/api/local-ai/not-a-route'));
+    await page.getByTitle('Vortex Terminal start menu', { exact: true }).click();
+    await page.getByRole('dialog', { name: 'VORTEX TERMINAL START MENU', exact: true }).getByRole('button', { name: /^Local AI / }).click();
+    const local = page.getByRole('dialog', { name: 'LOCAL AI ORCHESTRATOR', exact: true });
+    await expect(local.getByText('qwen3:0.6b').first()).toBeVisible();
+    await local.getByLabel('Close window').click();
     await page.getByLabel('Maximize application').click();
     await expect(page.getByLabel('Restore application')).toBeVisible();
     await page.getByLabel('Restore application').click();
@@ -67,7 +81,7 @@ function requireRealElectronBinary() {
     });
     await closed;
     app = null;
-    console.log('PASS: native Electron startup, real IPC, allowlist rejection, minimize/maximize/restore/close, real PTY/SSE and cleanup');
+    console.log('PASS: native Electron startup, real IPC, Local AI window and routes, allowlist rejection, minimize/maximize/restore/close, real PTY/SSE and cleanup');
   } finally {
     if (app) await app.close();
     fs.rmSync(tmp, { recursive: true, force: true });

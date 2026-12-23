@@ -232,3 +232,22 @@ def provider_confidence(decision: dict[str, Any], responded: bool) -> dict[str, 
             "agreement": "single-provider" if decision.get("winner") in {"llamafile", "gguf", "ollama"} else "deterministic",
             "provider": decision.get("winner"),
             "note": str(decision.get("reason") or "")}
+
+
+def score_model(*, latency_ms: float | None, required_mb: int | None, available_mb: int | None, pass_rate: float) -> dict[str, Any]:
+    """Score one already-eligible local model for the orchestrator.
+
+    Eligibility (validated, approved, enabled) is decided before this point.
+    The score only orders equals: measured speed first, then memory fit, then
+    the benchmark result. An unmeasured model never outranks a measured fast one.
+    """
+    speed = latency_membership(latency_ms)
+    speed_crisp = speed["fast"] + 0.55 * speed["ok"] + 0.1 * speed["slow"]
+    if latency_ms is not None:
+        # Small models all sit in the "fast" band; separate them by real latency.
+        speed_crisp *= 1.0 / (1.0 + float(latency_ms) / 8000.0)
+    fit = 0.5
+    if required_mb and available_mb:
+        fit = _clamp01(1.0 - required_mb / max(1, available_mb))
+    score = _clamp01(0.5 * speed_crisp + 0.2 * fit + 0.3 * _clamp01(pass_rate))
+    return {"score": round(score, 3), "speed": round(speed_crisp, 3), "memory_fit": round(fit, 3), "pass_rate": round(pass_rate, 3)}

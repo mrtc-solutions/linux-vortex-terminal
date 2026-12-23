@@ -17,7 +17,8 @@ import {
   ApiError, JsonRecord, OperationDocument, TurnResult,
   getModels, getSystemHealth, stopAll, getConversation, getTask, getOperation,
 } from '../services/vortexApi';
-import { startTurn, watchOperation, persistConversationId } from '../services/turnRunner';
+import { startTurn, watchOperation, watchReview, persistConversationId, conversationId } from '../services/turnRunner';
+import { AI_MODES, getLocalAi, getLocalAiRun, localAiAction, newRunId, orchestrationNote, splitModePrefix } from '../services/localAi';
 import { setLastTurn } from '../services/lastTurnStore';
 import { advisorySummary, guardianSummary, toFuzzyConsensus } from '../services/realFuzzyAdapter';
 import { detectRuntime } from '../services/runtime';
@@ -47,7 +48,9 @@ const HELP_TEXT = `Vortex Terminal // REAL COMMANDS (sidecar-backed, nothing sim
   Shell:     shell                      Open a raw host PTY (no Guardian, your keys)
   Views:     map, out, report
   Popups:    tasks, scope, tools, models, system, history, memory, settings,
-             launcher (start menu), aiops (advisory trace), about (app + downloads)`;
+             launcher (start menu), aiops (advisory trace), about (app + downloads),
+             localai (local models and modes)
+  AI mode:   @fast, @specialist, or @council before a question picks the mode once`;
 
 function shortCwd(cwd: string): string {
   const clean = cwd.replace(/\/+$/, '') || '/';
@@ -88,6 +91,20 @@ function commandOutput(operation: OperationDocument): { text: string; exitCode: 
   };
 }
 
+/** The orchestrator's review of an operation, or null when it made none. */
+function operationReview(operation: OperationDocument): JsonRecord | null {
+  const review = asRecord(asRecord(operation.analysis).local_ai);
+  return asRecord(review.orchestration).run_id ? review : null;
+}
+
+function reviewLine(operationId: string, review: JsonRecord, rawCommand?: string): TerminalLine {
+  const running = review.state === 'running';
+  const content = running
+    ? 'Local AI review is running. The result will appear here.'
+    : ['Local AI review (advisory)', orchestrationNote(review.orchestration), String(review.message || 'No answer.')].filter(Boolean).join('\n');
+  return { id: `review-${operationId}`, timestamp: new Date().toLocaleTimeString(), type: 'system', rawCommand, content };
+}
+
 export const TerminalView: React.FC<TerminalViewProps> = ({
   selectionRef,
   onInspectFuzzy,
@@ -106,6 +123,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
   const [stage, setStage] = useState('');
+  const [aiMode, setAiMode] = useState('');
   const [promptUser, setPromptUser] = useState('operator');
   const [promptCwd, setPromptCwd] = useState('~');
   const [connected, setConnected] = useState(false);
@@ -121,8 +139,40 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
     return () => { mountedRef.current = false; };
   }, []);
 
+  // The selector is this session's mode; it is stored with the conversation.
+  const loadAiMode = (id: string | undefined) => {
+    if (isWeb() || !id) return;
+    getLocalAi(id).then((payload) => { if (mountedRef.current) setAiMode(String((payload.local_ai || {}).session_mode || '')); }).catch(() => undefined);
+  };
+  useEffect(() => { loadAiMode(conversationId()); }, [connected]);
+  const chooseAiMode = (next: string) => {
+    setAiMode(next);
+    const id = conversationId();
+    if (id) {
+      localAiAction('session-mode', { conversation_id: id, mode: next || null }).catch((err: unknown) => appendLines([{
+        id: `mode-${Date.now()}`, timestamp: new Date().toLocaleTimeString(), type: 'error',
+        content: `The mode was not saved for this session: ${err instanceof Error ? err.message : String(err)}`,
+      }]));
+    }
+  };
+
   const appendLines = (lines: TerminalLine[]) => {
     setHistory((prev) => [...prev, ...lines].slice(-400));
+  };
+
+  // The review replaces its "running" line. The fixed id also stops a second
+  // watcher (leaving a conversation and coming back) from adding it twice.
+  const followReview = (operationId: string, conversation: string | undefined, rawCommand?: string) => {
+    const show = (line: TerminalLine) => {
+      if (!mountedRef.current || conversationId() !== conversation) return;
+      setHistory((prev) => [...prev.filter((item) => item.id !== line.id), line].slice(-400));
+    };
+    watchReview(operationId)
+      .then((review) => show(reviewLine(operationId, review || {}, rawCommand)))
+      .catch((err: unknown) => show({
+        ...reviewLine(operationId, {}, rawCommand), type: 'warning',
+        content: `The local AI review could not be read: ${err instanceof Error ? err.message : String(err)}\nThe command result above is complete. Reopen this conversation to check again.`,
+      }));
   };
 
   useEffect(() => {
@@ -136,6 +186,8 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
         const messages = payload.messages.map(asRecord).filter(message => !message.superseded_by).slice(-400);
         const lines: TerminalLine[] = [];
         const operations = new Map<string, OperationDocument>();
+        const reviewed = new Set<string>();
+        const pending: string[] = [];
         // Restore retained evidence, not a new execution. Four concurrent message
         // lookups bound API pressure for long saved conversations.
         for (let offset = 0; offset < messages.length; offset += 4) {
@@ -162,6 +214,12 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
                 result.push({ id: `${line.id}-evidence`, timestamp: line.timestamp,
                   type: rendered.exitCode === 0 ? 'output' : 'error', content: rendered.text,
                   tableData: rendered.table, meta: { modelName: `Saved operation ${operationId}`, exitCode: rendered.exitCode } });
+                const review = operationReview(operation);
+                if (review && !reviewed.has(operationId)) {
+                  reviewed.add(operationId);
+                  result.push(reviewLine(operationId, review));
+                  if (review.state === 'running') pending.push(operationId);
+                }
               }
             } catch (err) {
               result.push({ id: `${line.id}-warning`, timestamp: line.timestamp, type: 'warning',
@@ -174,6 +232,8 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
         persistConversationId(id);
         if (localStorage.getItem('vortex.conversationId') !== id) throw new Error('Unable to save conversation selection.');
         setHistory(lines.slice(-400));
+        pending.forEach((operationId) => followReview(operationId, id));
+        loadAiMode(id);  // each session keeps its own mode
         setLastTurn(null);
         setInputValue('');
         setCommandHistory([]);
@@ -318,14 +378,33 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
     }
     if (rendered.exitCode === 0) sound.playSuccess();
     else sound.playAlert();
+    // The operation is finished; a local model may still be reviewing it.
+    const review = operationReview(operation);
+    if (review?.state === 'running') {
+      appendLines([reviewLine(String(operation.id), review, rawCommand)]);
+      followReview(String(operation.id), conversationId(), rawCommand);
+    }
   };
 
   const runRealTurn = async (trimmed: string) => {
     const started = Date.now();
     setStage('Planning with the sidecar…');
     let turn: TurnResult;
+    const local = !isWeb();
+    const { mode: once, request } = local ? splitModePrefix(trimmed) : { mode: undefined, request: trimmed };
+    const runId = local ? newRunId() : '';
+    // Follow the run while the turn waits. 404 just means no local run started.
+    const progress = local ? window.setInterval(() => {
+      getLocalAiRun(runId).then((payload) => {
+        const events = Array.isArray(asRecord(payload.run).timeline) ? asRecord(payload.run).timeline as JsonRecord[] : [];
+        const latest = events[events.length - 1];
+        if (latest && busyRef.current && mountedRef.current) setStage(String(latest.message));
+      }).catch(() => undefined);
+    }, 2000) : 0;
     try {
-      turn = await startTurn(trimmed);
+      const isNew = !conversationId();
+      turn = await startTurn(request, undefined, local ? { mode: once || aiMode || undefined, runId } : {});
+      if (local && isNew && aiMode) chooseAiMode(aiMode);
     } catch (err) {
       setIsProcessing(false);
       setStage('');
@@ -340,6 +419,8 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
       }]);
       sound.playAlert();
       return;
+    } finally {
+      window.clearInterval(progress);
     }
     if (!mountedRef.current) return;
     setLastTurn(turn);
@@ -391,6 +472,10 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
         fallbackNote,
       } : null);
       const lines: TerminalLine[] = [];
+      const orchestration = orchestrationNote(turn.orchestration);
+      if (orchestration) {
+        lines.push({ id: `orch-${Date.now()}`, timestamp: new Date().toLocaleTimeString(), type: 'system', content: orchestration });
+      }
       if (fallbackNote) {
         lines.push({
           id: `fallback-${Date.now()}`, timestamp: new Date().toLocaleTimeString(),
@@ -579,7 +664,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
       setInputValue('');
       return;
     }
-    for (const popup of ['agent', 'tasks', 'scope', 'tools', 'dependencies', 'models', 'providers', 'system', 'history', 'memory', 'settings', 'launcher', 'aiops', 'about']) {
+    for (const popup of ['agent', 'tasks', 'scope', 'tools', 'dependencies', 'models', 'providers', 'system', 'history', 'memory', 'settings', 'launcher', 'aiops', 'localai', 'about']) {
       if (trimmed === popup) {
         appendLines([{ id: `input-${Date.now()}`, timestamp: timeStr, type: 'input', content: trimmed }]);
         onOpenPopup(popup, {});
@@ -656,7 +741,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
 
       const commandCandidates = [
         'help', 'clear', 'stop', 'shell', 'map', 'report', 'out',
-        'tasks', 'scope', 'tools', 'models', 'providers', 'system', 'history', 'memory', 'settings', 'launcher', 'retry', 'aiops', 'about',
+        'tasks', 'scope', 'tools', 'models', 'providers', 'system', 'history', 'memory', 'settings', 'launcher', 'retry', 'aiops', 'localai', 'about',
         'whoami', 'check disk usage', 'list listening ports', 'show system health',
       ];
 
@@ -898,6 +983,18 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
         />
 
         <div className="flex items-center space-x-1 shrink-0">
+          {!isWeb() && (
+            <select
+              aria-label="Local AI mode for this session"
+              title={AI_MODES.find((item) => item.id === aiMode)?.help || 'Uses the default mode from Local AI settings'}
+              value={aiMode}
+              onChange={(e) => chooseAiMode(e.target.value)}
+              className="bg-black/60 border border-[var(--theme-border)] rounded px-1 py-1 text-xs text-stone-300 cursor-pointer"
+            >
+              <option value="">AI: default</option>
+              {AI_MODES.map((item) => <option key={item.id} value={item.id}>AI: {item.label}</option>)}
+            </select>
+          )}
           <button
             onClick={handleStopAll}
             className="flex items-center space-x-1 px-2 py-1 rounded border border-rose-900/60 text-rose-300 font-semibold text-xs hover:bg-rose-950/40 transition-colors cursor-pointer"
