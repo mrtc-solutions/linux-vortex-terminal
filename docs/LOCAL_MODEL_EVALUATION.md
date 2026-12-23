@@ -112,3 +112,26 @@ models, each alone on a GitHub runner, and runs the orchestrator tests with
 `qwen3:0.6b` and `qwen2.5:0.5b`. Reports are attached to the run. Low scores do
 not fail the job, and nothing is approved. A runner has more RAM and a different
 CPU than your machine, so its speed and memory results do not replace a local run.
+
+### Measured on 2026-12-23
+
+Commit `8af3701`, Ollama 0.40.25, GitHub runner, context 2048. Cases passed of 5;
+4 are needed. This is screening on five synthetic cases, not approval.
+
+| Model | general | classification | summarization | coding | security_coding | security_analysis | ids_risk |
+|---|---|---|---|---|---|---|---|
+| `qwen3:0.6b` | 5 | 2 | 5 | 4 | 0 | 2 | 2 |
+| `qwen2.5:0.5b` | 5 | 2 | 5 | 5 | 1 | 1 | 3 |
+| `gemma3:270m` | 4 | 2 | 5 | 2 | 0 | 0 | 0 |
+| `smollm2:360m` | 5 | 3 | 5 | 5 | 0 | 1 | 1 |
+| `qwen2.5-coder:0.5b` | 5 | 2 | 5 | 5 | 0 | 0 | 2 |
+| CyberCoder-0.5B | 5 | 3 | 5 | 5 | 1 | 0 | 1 |
+| slips-immune-risk 1.5b | 5 | 5 | 5 | 5 | 4 | 1 | 2 |
+| nexus-security | 4 | 2 | 0 | 5 | 0 | 0 | 1 |
+
+* **No model passed `security_analysis` or `ids_risk`.** SPECIALIST mode has no
+  candidate for these on this evidence and says so instead of substituting one.
+  The two models named for these roles did not pass them.
+* Only slips-immune-risk passed `security_coding`, at the minimum score.
+* Scores move by one or two cases when a prompt changes. Do not read small
+  differences as a ranking.
