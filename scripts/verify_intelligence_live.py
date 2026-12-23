@@ -36,20 +36,22 @@ def main() -> int:
     parser.add_argument("--report", default="out/intelligence_live_report.json")
     args = parser.parse_args()
     settings = load_settings()
-    governance = approved_models(settings)
+    store = Store()
+    governance = approved_models(settings, store=store)
     eligible = governance.get("eligible") or []
     print(f"[live] approved local models: {[m['model'] for m in eligible]}")
     print(f"[live] resource mode: {governance.get('resource_mode')}, policy: {governance.get('policy')}")
     if not eligible:
         print("[live] BLOCKED: no approved local models are installed. No real inference was performed.")
-        print("[live] On your Linux host, start Ollama and activate an already-installed model:")
+        print("[live] On your Linux host, start Ollama, then benchmark and approve an "
+              "already-installed model in the Local AI window (nothing is downloaded here):")
         print("         ollama serve")
-        print("         ./vortex ollama models activate --help   # or use LOCAL AI / MODELS in the UI")
+        print("         python3 scripts/benchmark_local_model.py <installed-model>")
+        print("         # Local AI window -> Benchmark -> Approve (digest-bound operator decision)")
         print("         python3 scripts/verify_intelligence_live.py")
         return 2
 
     engine = IntelligenceEngine()
-    store = Store()
     workspace = Workspace(store)
     executor = ExecutionManager(store)
     executor.workspace = workspace
@@ -97,10 +99,11 @@ def main() -> int:
     executor.shutdown()
 
     # 3. Versioned evaluation suite with real local models.
-    suite = run_suite(mode="real_local_models", settings=settings)
+    suite = run_suite(mode="real_local_models", settings=settings, store=store)
     payload = {
         "mode": "real_local_models",
         "approved_models": [m["model"] for m in eligible],
+        "approval_policy": "Only digest-benchmarked, operator-approved local models; no downloads or automatic approval.",
         "live_cases": outputs,
         "evaluation_suite": suite,
     }

@@ -28,7 +28,66 @@ def _import_manager():
     return manager
 
 
-def approved_models(settings: dict[str, Any] | None = None) -> dict[str, Any]:
+def _default_store() -> Any | None:
+    try:
+        try:
+            from ..vortex_backend import Store
+        except ImportError:
+            from vortex_backend import Store  # type: ignore
+        return Store()
+    except Exception:
+        return None
+
+
+def _orchestrator_approved(settings: dict[str, Any], store: Any | None) -> list[dict[str, Any]]:
+    """Models approved through the new local orchestrator's digest-bound gate.
+
+    `models.local_registry` is authoritative for the eight orchestrated tags:
+    a model is eligible only after a recorded benchmark validated a capability
+    for its exact digest and the operator explicitly approved that digest.
+    """
+    if store is None:
+        return []
+    try:
+        try:
+            from ..models import local_models as local_models_mod
+            from ..models import local_registry
+        except ImportError:
+            from models import local_models as local_models_mod  # type: ignore
+            from models import local_registry  # type: ignore
+        snapshot = local_registry.snapshot(store, settings)
+    except Exception:
+        return []
+    if (snapshot.get("ollama") or {}).get("state") != "healthy":
+        return []
+    eligible: list[dict[str, Any]] = []
+    for item in snapshot.get("models") or []:
+        if not item.get("approved"):
+            continue
+        size_bytes = item.get("size_bytes")
+        size_gb = round(size_bytes / (1024 ** 3), 2) if isinstance(size_bytes, int) else None
+        eligible.append({
+            "model": item["name"],
+            "provider": "ollama",
+            "roles": sorted(item.get("validated") or []),
+            "active_roles": ["local_orchestrator_approved"],
+            "approved": True,
+            "approval_basis": (
+                "local orchestrator benchmark + operator approval (digest "
+                + str(item.get("digest") or "")[:12] + ")"
+            ),
+            "approx_size_gb": size_gb,
+            "resource_tier": "low" if (size_gb is not None and size_gb < 2.6) else "standard",
+            "managed": local_models_mod.is_managed(item["name"]),
+            "digest": item.get("digest"),
+            "details": item.get("details") or {},
+            "size_bytes": size_bytes,
+            "memory": item.get("memory") or {},
+        })
+    return eligible
+
+
+def approved_models(settings: dict[str, Any] | None = None, *, store: Any | None = None) -> dict[str, Any]:
     """Return installed, approved eligible models and honest exclusion reasons."""
     settings = settings or {}
     router = _import_router()
@@ -47,6 +106,13 @@ def approved_models(settings: dict[str, Any] | None = None) -> dict[str, Any]:
     eligible: list[dict[str, Any]] = []
     excluded: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
+    # The new orchestrator's digest-bound approval takes precedence over the
+    # older role-catalog approval for the same installed model.
+    for entry in _orchestrator_approved(settings, store if store is not None else _default_store()):
+        if allowed and entry["model"] not in allowed:
+            continue
+        seen.add((entry["provider"], entry["model"]))
+        eligible.append(entry)
 
     def consider(name: str, provider: str, *, roles: list[str], active_roles: list[str],
                  approved_for_analysis: bool, size_gb: float | None, tier: str = "standard") -> None:

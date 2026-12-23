@@ -396,8 +396,13 @@ def compare(primary: dict[str, Any], reviewer: dict[str, Any]) -> dict[str, Any]
                                   "resolution": finding_status(finding) if finding_status(match) != "supported"
                                   else (finding_status(match) if finding_status(finding) != "supported" else "unresolved")})
         else:
+            # Both independent replies must check out against the packet; a
+            # matched pair where one quote is fabricated is not "supported".
+            resolution = ("supported" if statuses == {"supported"}
+                          else "not_in_evidence" if "not_in_evidence" in statuses
+                          else "unverified")
             agreements.append({"title": finding["title"], "primary": finding, "reviewer": match,
-                               "resolution": "supported" if "supported" in statuses else ("not_in_evidence" if statuses == {"not_in_evidence"} else "unverified")})
+                               "resolution": resolution})
     for finding in remaining:
         disagreements.append({"kind": "only_reviewer", "title": finding["title"], "primary": None, "reviewer": finding,
                               "resolution": finding_status(finding)})

@@ -19,7 +19,7 @@ from .claims import ClaimExtractor, parse_model_response
 from .evidence import EvidenceEngine
 from .types import EvidencePackage, ModelAssessment
 
-MAX_ASSESSMENT_CHARS = 12000
+MAX_ASSESSMENT_CHARS = 2600  # fits the 2048-token low-resource context with a 512-token reply
 MAX_CLAIMS_IN_PROMPT = 10
 
 _SYSTEM_BASE = (
@@ -191,11 +191,27 @@ def _unload(provider: str) -> str:
 
 
 def _invoke(entry: dict[str, Any], messages: list[dict[str, str]],
-            settings: dict[str, Any]) -> tuple[str, int, dict[str, Any]]:
+            settings: dict[str, Any], *, store: Any = None) -> tuple[str, int, dict[str, Any]]:
     """Run one bounded inference call against the existing local providers."""
     router = _import_router()
     provider = str(entry.get("provider") or "ollama")
     model = str(entry["model"])
+    # Orchestrated models must use the single resource-aware load/run path so
+    # memory checks, GATE serialisation and unload_others cannot be bypassed.
+    if provider == "ollama" and entry.get("managed"):
+        try:
+            from ..models import local_runtime
+        except ImportError:
+            from models import local_runtime  # type: ignore
+        reply = local_runtime.infer(
+            store, settings, entry, messages,
+            max_tokens=int(settings.get("intel_num_predict", 512)),
+            timeout=max(2, min(int(settings.get("model_timeout_seconds",
+                                               settings.get("intelligence_model_timeout_seconds", 90))), 180)),
+        )
+        return str(reply["text"]), int((reply.get("metrics") or {}).get("wall_ms") or 0), {
+            "done_reason": reply.get("done_reason"), "engine": "local_orchestrator",
+        }
     sequential_settings = dict(settings or {})
     # Existing Ollama keep-alive mechanism: 0m releases the model right after
     # this call. This replaces concurrent multi-model loading during review.
@@ -222,7 +238,7 @@ def _invoke(entry: dict[str, Any], messages: list[dict[str, str]],
             "options": {
                 "temperature": 0.1,
                 "num_ctx": int(sequential_settings.get("intel_context_tokens", 2048)),
-                "num_predict": int(sequential_settings.get("intel_num_predict", 900)),
+                "num_predict": int(sequential_settings.get("intel_num_predict", 512)),
             },
             "messages": messages,
         }
@@ -261,7 +277,8 @@ def assess_one(*, entry: dict[str, Any], role: str, package: EvidencePackage,
                profile: Any, settings: dict[str, Any],
                disputed_claims: list[dict[str, Any]] | None = None,
                invoke: Callable[..., tuple[str, int, dict[str, Any]]] | None = None,
-               unload: Callable[[str], str] | None = None) -> ModelAssessment:
+               unload: Callable[[str], str] | None = None,
+               store: Any = None) -> ModelAssessment:
     """Load, evaluate, store and unload exactly one model."""
     model = str(entry.get("model") or "unknown")
     provider = str(entry.get("provider") or "ollama")
@@ -279,7 +296,7 @@ def assess_one(*, entry: dict[str, Any], role: str, package: EvidencePackage,
     call = invoke or _invoke
     unload_fn = unload or _unload
     try:
-        response_text, latency_ms, extra = call(entry, messages, settings)
+        response_text, latency_ms, extra = call(entry, messages, settings, store=store) if call is _invoke else call(entry, messages, settings)
         assessment.response_text = str(response_text)[:MAX_ASSESSMENT_CHARS]
         assessment.latency_ms = int(latency_ms or (time.monotonic() - started) * 1000)
         narrative, structured, warnings = parse_model_response(assessment.response_text)

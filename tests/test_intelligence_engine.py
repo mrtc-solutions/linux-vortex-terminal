@@ -692,6 +692,134 @@ class AuditRegressionTests(unittest.TestCase):
                              if c["originating_model"] != "vortex-deterministic"))
         _ = DeterministicCheck
 
+    def test_orchestrator_approved_models_are_visible_and_gated(self):
+        from tests.fake_ollama import FakeOllama
+        from backend.models import local_registry
+        fake = FakeOllama({"qwen3:0.6b": "a" * 64, "qwen2.5:0.5b": "b" * 64})
+        settings = {"ollama_endpoint": fake.endpoint}
+        fake.store = self.store
+        digest = fake.models["qwen3:0.6b"]
+        local_registry.save_benchmark(self.store, "qwen3:0.6b", "general", digest,
+                                      "vortex-local-2", 5, 5, True, {"median_ms": 100}, [])
+        # Before approval, no orchestrator model is eligible to the engine.
+        self.assertEqual(approved_models(settings, store=self.store)["eligible"], [])
+        local_registry.set_enabled(self.store, "qwen3:0.6b", True)
+        local_registry.approve(self.store, settings, "qwen3:0.6b", True)
+        eligible = approved_models(settings, store=self.store)["eligible"]
+        self.assertEqual([entry["model"] for entry in eligible], ["qwen3:0.6b"])
+        self.assertTrue(eligible[0]["managed"])
+        self.assertIn("operator approval", eligible[0]["approval_basis"])
+        # The operator allowlist still restricts orchestrator-approved models.
+        self.assertEqual(
+            approved_models({**settings, "intelligence_approved_models": "other:model"},
+                            store=self.store)["eligible"],
+            [],
+        )
+
+    def test_orchestrator_council_never_labels_a_fabricated_quote_supported(self):
+        from backend.models import evidence as oe
+        packet = oe.build_packet(
+            "Review the login log",
+            [{"kind": "log", "source": "auth.log",
+              "content": "2026-12-23 sshd: Failed password for invalid user admin from 10.0.0.5 port 22"}],
+            task_type="security_analysis",
+        )
+        finding = {
+            "title": "Repeated failed SSH login", "category": "authentication", "severity": "medium",
+            "confidence": 0.9, "evidence_refs": ["E1"],
+            "evidence_quote": "Failed password for invalid user admin",
+            "explanation": "Brute-force attempt from 10.0.0.5",
+        }
+        primary = {"summary": "s", "findings": [dict(finding)], "assumptions": [],
+                   "missing_evidence": [], "next_steps": [], "confidence": 0.9}
+        reviewer = {"summary": "s", "findings": [dict(finding, evidence_quote="No intrusion detected at all")],
+                    "assumptions": [], "missing_evidence": [], "next_steps": [], "confidence": 0.9}
+        first = oe.validate_reply(json.dumps(primary), packet, schema=oe.FINDINGS_SCHEMA)["data"]
+        second = oe.validate_reply(json.dumps(reviewer), packet, schema=oe.FINDINGS_SCHEMA)["data"]
+        comparison = oe.compare(first, second)
+        self.assertNotEqual(comparison["agreements"][0]["resolution"], "supported")
+        self.assertEqual(comparison["confidence"]["level"], "low")
+
+    def test_managed_models_use_single_resource_aware_runtime(self):
+        from backend.intelligence.model_runner import _invoke
+        from unittest.mock import patch as mock_patch
+        entry = {"provider": "ollama", "model": "qwen3:0.6b", "managed": True, "digest": "a" * 64}
+        with mock_patch("backend.models.local_runtime.infer", return_value={
+            "text": "ok", "done_reason": "stop", "metrics": {"wall_ms": 42},
+        }) as infer:
+            text, latency, extra = _invoke(entry, [{"role": "user", "content": "hi"}],
+                                           {"ollama_endpoint": "http://127.0.0.1:11434"}, store=self.store)
+        self.assertEqual((text, latency, extra["engine"]), ("ok", 42, "local_orchestrator"))
+        infer.assert_called_once()
+        self.assertIs(infer.call_args.args[0], self.store)
+
+    def test_conversation_turn_does_not_overwrite_orchestrator_reply(self):
+        from backend.orchestrate import _conversation_turn
+        from backend.workspace import Workspace
+        from unittest.mock import patch as mock_patch
+        ws = Workspace(self.store)
+        conv = ws.create_conversation("Review the supplied log")
+        canned = {"state": "responded", "reply": "quote verified: Failed password",
+                  "provider": "ollama-local", "model": "qwen3:0.6b",
+                  "orchestration": {"run_id": "r1", "state": "answered"}}
+        with mock_patch("backend.conversation.respond", return_value=canned), \
+             mock_patch("backend.orchestrate._run_intelligence", side_effect=AssertionError("double model pass")):
+            result = _conversation_turn(ws, "Review the supplied log", conv, {"intelligence_enabled": True})
+        self.assertIn("quote verified", result["reply"])
+        self.assertNotIn("verification", result["message"]["meta"])
+
+    def test_finish_task_defers_to_orchestrator_owned_review(self):
+        from backend.orchestrate import _orchestrator_owns_review
+        from tests.fake_ollama import FakeOllama
+        from backend.models import local_registry
+        fake = FakeOllama({"qwen3:0.6b": "a" * 64})
+        settings = {"ollama_endpoint": fake.endpoint, "local_ai_task_mode": "specialist"}
+        plan = {"id": "plan-1", "request": "whoami"}
+        self.assertTrue(_orchestrator_owns_review(self.store, settings, plan, {}))
+        # Without an explicit mode or approved orchestrator model, Auto does not own it.
+        self.assertFalse(_orchestrator_owns_review(self.store, {"ollama_endpoint": fake.endpoint}, plan, {}))
+        digest = fake.models["qwen3:0.6b"]
+        local_registry.save_benchmark(self.store, "qwen3:0.6b", "general", digest,
+                                      "vortex-local-2", 5, 5, True, {"median_ms": 100}, [])
+        local_registry.set_enabled(self.store, "qwen3:0.6b", True)
+        local_registry.approve(self.store, settings, "qwen3:0.6b", True)
+        self.assertTrue(_orchestrator_owns_review(
+            self.store, {"ollama_endpoint": fake.endpoint}, plan, {},
+        ))
+
+    def test_intelligence_prompt_respects_low_resource_context_budget(self):
+        from backend.intelligence.model_runner import MAX_ASSESSMENT_CHARS, build_messages
+        from backend.intelligence.profiles import select_profile
+        from backend.intelligence.types import EvidenceItem, EvidencePackage
+        package = EvidencePackage("Analyse the supplied log")
+        package.items.append(EvidenceItem(
+            evidence_id="ev-" + "a" * 12, source_type="log", source_reference="auth.log",
+            content=("Failed password line\n" * 400), timestamp="2026-12-23", scope="local",
+            content_hash="h" * 64, trust_level="observed",
+        ))
+        messages = build_messages("primary", package, select_profile("Analyse the supplied log"))
+        user = messages[1]["content"]
+        self.assertLessEqual(len(user), MAX_ASSESSMENT_CHARS + 500)
+        self.assertIn("MODEL CONTEXT LIMIT", user)
+
+    def test_stale_or_disabled_orchestrator_approval_is_not_eligible(self):
+        from tests.fake_ollama import FakeOllama
+        from backend.models import local_registry
+        fake = FakeOllama({"qwen3:0.6b": "a" * 64})
+        settings = {"ollama_endpoint": fake.endpoint}
+        digest = fake.models["qwen3:0.6b"]
+        local_registry.save_benchmark(self.store, "qwen3:0.6b", "general", digest,
+                                      "vortex-local-2", 5, 5, True, {"median_ms": 100}, [])
+        local_registry.set_enabled(self.store, "qwen3:0.6b", True)
+        local_registry.approve(self.store, settings, "qwen3:0.6b", True)
+        self.assertEqual(len(approved_models(settings, store=self.store)["eligible"]), 1)
+        local_registry.set_enabled(self.store, "qwen3:0.6b", False)
+        self.assertEqual(approved_models(settings, store=self.store)["eligible"], [])
+        local_registry.set_enabled(self.store, "qwen3:0.6b", True)
+        # A re-pulled model has a different digest, so its old approval is stale.
+        fake.models["qwen3:0.6b"] = "c" * 64
+        self.assertEqual(approved_models(settings, store=self.store)["eligible"], [])
+
 class EvaluationSuiteTests(unittest.TestCase):
     def test_honest_report_separates_orchestration_from_model_quality(self):
         report = run_suite(settings={"offline": True})

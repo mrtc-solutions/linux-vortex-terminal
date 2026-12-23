@@ -174,7 +174,7 @@ def _start_operation(workspace: Any, executor: Any, task_id: str, plan: dict[str
         raise
 
 
-def _intelligence_available(settings: dict[str, Any]) -> bool:
+def _intelligence_available(settings: dict[str, Any], store: Any = None) -> bool:
     """True only when the setting is on and an approved local model is installed."""
     if settings.get("intelligence_enabled") is False:
         return False
@@ -183,7 +183,26 @@ def _intelligence_available(settings: dict[str, Any]) -> bool:
             from .intelligence.governance import approved_models
         except ImportError:
             from intelligence.governance import approved_models  # type: ignore
-        return bool(approved_models(settings).get("eligible"))
+        return bool(approved_models(settings, store=store).get("eligible"))
+    except Exception:
+        return False
+
+
+def _orchestrator_owns_review(store: Any, settings: dict[str, Any], plan: dict[str, Any],
+                             operation: dict[str, Any], task: dict[str, Any] | None = None) -> bool:
+    """True when the local AI orchestrator is the designated reviewer of an operation."""
+    try:
+        try:
+            from .models import local_registry, orchestrator
+        except ImportError:
+            from models import local_registry, orchestrator  # type: ignore
+        override = settings.get("local_ai_task_mode") or local_registry.session_mode(
+            store, f"plan:{plan.get('id')}")
+        owns, _, _ = orchestrator.takes_over(
+            store, settings, override, (task or {}).get("conversation_id"),
+            str(plan.get("request") or ""), 1,
+        )
+        return bool(owns)
     except Exception:
         return False
 
@@ -287,7 +306,12 @@ def _conversation_turn(workspace: Any, request: str, conversation: dict[str, Any
         "orchestration": result.get("orchestration"),
     }
     verification = None
-    if result.get("state") == "responded" and workspace and _intelligence_available(settings):
+    # When the local orchestrator owns this turn it already ran its own
+    # evidence-grounded review. Running a second model pass or replacing the
+    # reply would violate the single-authority rule and lose its verification.
+    orchestrator_owned = bool(result.get("orchestration"))
+    if (not orchestrator_owned and result.get("state") == "responded"
+            and workspace and _intelligence_available(settings, store=workspace.store)):
         try:
             try:
                 from .intelligence.profiles import select_profile
@@ -573,7 +597,14 @@ def finish_task(workspace: Any, task_id: str, operation: dict[str, Any], plan: d
             except ImportError:
                 from config import load_settings  # type: ignore
             settings = load_settings()
-            if settings.get("intelligence_enabled") is not False:
+            settings.update(operation.get("settings_snapshot") or {})
+            if settings.get("intelligence_enabled") is False:
+                verification = None
+            elif _orchestrator_owns_review(store, settings, plan, operation, task):
+                # The local orchestrator reviews this operation; never run a
+                # second sequential model pass against the same evidence.
+                verification = None
+            else:
                 verification = _run_intelligence(
                     str(plan.get("request") or task.get("request") or ""),
                     settings=settings,

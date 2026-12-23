@@ -5309,7 +5309,7 @@ class VortexHandler(BaseHTTPRequestHandler):
                     except ImportError:
                         from intelligence.governance import approved_models  # type: ignore
                     load_settings = _load("config").load_settings
-                    return self._json(200, approved_models(load_settings()))
+                    return self._json(200, approved_models(load_settings(), store=self.store))
                 except Exception as exc:
                     return self._json(500, {"error": {"code": "intelligence_error", "message": str(exc)[:200]}})
             if path == "/api/intelligence/records":

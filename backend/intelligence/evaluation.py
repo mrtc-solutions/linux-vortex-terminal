@@ -78,7 +78,7 @@ def run_suite(*, suite_path: str | Path | None = None,
               invoke: Callable[..., tuple[str, int, dict[str, Any]]] | None = None,
               unload: Callable[[str], str] | None = None,
               settings: dict[str, Any] | None = None,
-              mode: str = "deterministic-harness") -> dict[str, Any]:
+              mode: str = "deterministic-harness", store: Any = None) -> dict[str, Any]:
     """Execute the versioned suite.
 
     ``mode`` must clearly distinguish a real local-model run from a
@@ -89,7 +89,7 @@ def run_suite(*, suite_path: str | Path | None = None,
 
     suite = load_suite(suite_path)
     settings = settings or {}
-    governance = approved_models(settings)
+    governance = approved_models(settings, store=store)
     has_models = bool(governance.get("eligible"))
     engine = IntelligenceEngine(invoke=invoke, unload=unload)
     results: list[dict[str, Any]] = []
@@ -102,7 +102,7 @@ def run_suite(*, suite_path: str | Path | None = None,
         application_records = None
         if supplied_log:
             application_records = [{"reference": "evaluation/supplied-log", "content": supplied_log}]
-        record = engine.analyse(objective, settings=settings,
+        record = engine.analyse(objective, settings=settings, store=store,
                                 explicit_profile=case.get("category"),
                                 application_records=application_records)
         rec = record.to_dict()

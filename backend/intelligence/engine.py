@@ -88,7 +88,7 @@ class IntelligenceEngine:
             calculations=calc_items,
             settings=settings,
         )
-        governance = approved_models(settings)
+        governance = approved_models(settings, store=store)
         record_id = "intel-" + hashlib.sha256(
             f"{now_iso()}|{objective}|{package.fingerprint}".encode("utf-8")
         ).hexdigest()[:16]
@@ -178,6 +178,7 @@ class IntelligenceEngine:
             assessment = assess_one(
                 entry=entry, role=role, package=package, profile=profile, settings=settings,
                 disputed_claims=disputed, invoke=callable_invoke, unload=callable_unload,
+                store=store,
             )
             assessments.append(assessment)
             claims.extend(assessment.claims)

@@ -1,6 +1,6 @@
 # Vortex Terminal — Evidence-Grounded Intelligence Engine
 
-**Branch:** `arena/3c13c5dd-linux-vortex-terminal`
+**Branch:** `arena/3c13c5dd-linux-vortex-terminal` (merged with `origin/main` @ `ab24748`, the local AI orchestrator architecture)
 **Design principle:** evidence and deterministic verification determine what is presented as established fact — never model consensus, confidence, length, or majority vote.
 
 ---
@@ -49,6 +49,7 @@ Models never approve, execute, change scope, manufacture evidence IDs or tool re
 
 * `backend/models/router.py` — `model_status`, `hardware_profile`, `loopback_http_endpoint`, `_chat`, `_consult_llamafile`, `_model_keepalive`, Ollama/GGUF/llamafile providers.
 * `backend/models/manager.py` — `catalog`, `routing_preferences`, role activation as approval source.
+* `backend/models/local_registry.py` / `local_runtime.py` / `ollama_client.py` / `evidence.py` / `orchestrator.py` (PR #35) — digest-bound operator approval and benchmark validation; `local_registry.snapshot` is now the authoritative source for orchestrated models, and managed models run through `local_runtime.infer` (memory guard + `GATE` serialisation).
 * `backend/models/gguf.py::unload`, `backend/models/llamafile.py::server_stop` — model release.
 * `backend/vortex_backend.py::Store` — SQLite WAL, hash-chained audit, `redact`, `safe_file_target`, `build_plan`, retention/prune.
 * `backend/orchestrate.py` — `_conversation_turn` and `finish_task` hooks (observed operations generate evidence packages).
@@ -86,21 +87,21 @@ Models never approve, execute, change scope, manufacture evidence IDs or tool re
 | 4 — triangulation | `backend/intelligence/triangulation.py` | Unsupported agreement stays `AGREEMENT_UNVERIFIED`, contradictions detected/resolved, evidence precedence |
 | 5 — synthesis | `backend/intelligence/synthesis.py` | Answer built from verified ledger; no concatenation, no confidence %, objective preserved |
 | 6 — interface | `src/components/VerificationPanel.tsx`, `src/types/terminal.ts`, `src/components/TerminalView.tsx` | Main answer remains primary; collapsed verification trail with claims, evidence, checks, disagreements, feedback |
-| 7 — evaluation, feedback & security | `backend/intelligence/{feedback,evaluation}.py`, `tests/evaluation/suite_v1.json`, `tests/test_intelligence_engine.py`, `scripts/verify_intelligence_live.py`, `tests/evaluation/live_intelligence_check.sh` | 28 unit/integration tests pass; real production `run_turn("whoami")` → `finish_task` produced a stored verification record with observed command evidence; no Guardian bypass |
-| Audit fixes | `backend/intelligence/{triangulation,verifiers,synthesis,storage,model_runner,evaluation}.py`, `backend/vortex_backend.py`, `tests/test_intelligence_engine.py` | 5 adversarial regression tests; API evidence forgery rejected; disagreement resolution scoped to disputed claims; unverified factual claims cap evidence support; arithmetic override requires an actual arithmetic expression; prompts disclose truncation; evaluation metrics never fabricate rates without an oracle or models |
+| 7 — evaluation, feedback & security | `backend/intelligence/{feedback,evaluation}.py`, `tests/evaluation/suite_v1.json`, `tests/test_intelligence_engine.py`, `scripts/verify_intelligence_live.py`, `tests/evaluation/live_intelligence_check.sh` | 35 unit/integration tests pass; real production `run_turn("whoami")` → `finish_task` produced a stored verification record with observed command evidence; no Guardian bypass |
+| Audit fixes | `backend/intelligence/{triangulation,verifiers,synthesis,storage,model_runner,governance,engine,evaluation}.py`, `backend/models/evidence.py`, `backend/orchestrate.py`, `backend/vortex_backend.py`, `tests/test_intelligence_engine.py` | 9 findings fixed with 13 regression tests (API evidence forgery, scoped disagreement resolution, winner exclusion, agreement gating, inconclusive checks, verbatim objective, orchestrator approval/digest invalidation, single runtime, no double model pass, bounded prompts, honest evaluation metrics) |
 
 ## 5. Tests executed in this environment
 
 ```bash
 python3 -m compileall -q backend cli
-python3 -m unittest tests.test_intelligence_engine -v          # 28/28 pass
-python3 -m unittest tests.test_intelligence_engine tests.test_conversation_routing \
-    tests.test_http tests.test_webapi tests.test_security \
-    tests.test_intelligence tests.test_vortex -q               # 252/253 pass (1 dist/index.html failure)
-python3 -m unittest discover -s tests -p 'test_*.py' -q        # 725/791 pass (66 pre-existing env failures)
+python3 -m unittest tests.test_intelligence_engine -v          # 35/35 pass
+python3 -m unittest tests.test_intelligence_engine \
+    tests.test_local_orchestrator tests.test_local_real_inference \
+    tests.test_conversation_routing -q                         # 153 run, all pass (6 real-Ollama skipped)
+python3 -m unittest discover -s tests -p 'test_*.py' -q        # 830/901 pass (65 dist/index.html env failures, 6 real-Ollama skipped)
 ```
 
-**Pre-existing environment failures (unrelated to this feature):** tests that require `dist/index.html` (`npm run build` / Electron packaging; `node_modules` and `dist` are absent in this checkout) and one date-sensitive arbitration freshness test (`test_d_stale_history_penalized`). `tsc --noEmit` could not run because `node_modules` is absent; TypeScript changes were checked statically.
+**Pre-existing environment failures (unrelated to this feature):** tests that require `dist/index.html` (`npm run build` / Electron packaging; `node_modules` and `dist` are absent in this checkout). `tsc --noEmit` could not run because `node_modules` is absent; TypeScript changes were checked statically. Six tests requiring a live Ollama server with real models are skipped here (CI runs them).
 
 ## 6. Honest limitation — real model inference blocked in Arena
 
@@ -116,7 +117,7 @@ ollama serve
 # Full live acceptance (HTTP verification, real observed operation, versioned suite, feedback)
 bash tests/evaluation/live_intelligence_check.sh
 
-# Or directly:
+# Or directly (uses only digest-benchmarked, operator-approved local models):
 python3 scripts/verify_intelligence_live.py --report out/intelligence_live_report.json
 ```
 
