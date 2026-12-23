@@ -209,7 +209,12 @@ function loopbackJson(url, method, body, options = {}) {
       reject(new Error('Invalid sidecar URL'));
       return;
     }
-    if (parsed.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname)) {
+    if (
+      parsed.protocol !== 'http:' ||
+      !['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname) ||
+      parsed.username ||
+      parsed.password
+    ) {
       reject(new Error('Sidecar request must target a loopback http address'));
       return;
     }

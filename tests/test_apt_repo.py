@@ -283,12 +283,16 @@ class InstalledPayloadTests(_DebCase):
         self.assertEqual(proc.stdout.strip(), f"vortex {APP_VERSION}")
 
     def test_extracted_payload_boots_and_serves_health_and_ui(self):
+        import secrets
         import sys
+        import urllib.error
 
         tree = self._extract()
         entry = tree / "usr" / "share" / "vortex" / "cli" / "vortex.py"
         port = _free_port()
+        token = secrets.token_hex(32)
         env = _contained_env(self.home / "serve-home")
+        env["VORTEX_SIDECAR_TOKEN"] = token
         proc = subprocess.Popen(
             [sys.executable, str(entry), "serve", "--bind-host", "127.0.0.1", "--bind-port", str(port)],
             env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -300,7 +304,11 @@ class InstalledPayloadTests(_DebCase):
                 if proc.poll() is not None:
                     self.fail(f"installed sidecar exited early with status {proc.returncode}")
                 try:
-                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=5) as response:
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/health",
+                        headers={"X-Vortex-Token": token},
+                    )
+                    with urllib.request.urlopen(req, timeout=5) as response:
                         if response.status == 200:
                             health = json.loads(response.read().decode("utf-8"))
                             break
@@ -310,6 +318,10 @@ class InstalledPayloadTests(_DebCase):
             assert health is not None
             self.assertEqual(health.get("version"), APP_VERSION)
             self.assertEqual(health.get("backend"), "online")
+            # Unauthenticated API access must remain denied (401) in the packaged payload.
+            with self.assertRaises(urllib.error.HTTPError) as unauth:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=5)
+            self.assertEqual(unauth.exception.code, 401)
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=10) as response:
                 body = response.read()
                 self.assertEqual(response.status, 200)
@@ -323,6 +335,7 @@ class InstalledPayloadTests(_DebCase):
                 proc.wait(timeout=15)
 
     def test_extracted_payload_boots_with_no_host_tools_on_path(self):
+        import secrets
         import sys
 
         tree = self.home / "installed-min"
@@ -331,7 +344,9 @@ class InstalledPayloadTests(_DebCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         entry = tree / "usr" / "share" / "vortex" / "cli" / "vortex.py"
         port = _free_port()
+        token = secrets.token_hex(32)
         env = _contained_env(self.home / "minimal-home")
+        env["VORTEX_SIDECAR_TOKEN"] = token
         # A bare user PC may lack curl, git, ss, and friends: the sidecar must
         # boot and serve with every host-tool probe reporting absent.
         env["PATH"] = str(self.home / "empty-path")
@@ -347,7 +362,11 @@ class InstalledPayloadTests(_DebCase):
                 if proc.poll() is not None:
                     self.fail(f"sidecar with empty PATH exited early with status {proc.returncode}")
                 try:
-                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=5) as response:
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/health",
+                        headers={"X-Vortex-Token": token},
+                    )
+                    with urllib.request.urlopen(req, timeout=5) as response:
                         if response.status == 200:
                             health = json.loads(response.read().decode("utf-8"))
                             break

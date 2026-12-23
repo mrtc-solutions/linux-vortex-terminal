@@ -90,7 +90,22 @@ def _prompt_guard():
 
 def _minimized_settings_snapshot(settings: dict[str, Any] | None) -> dict[str, Any]:
     src = settings if isinstance(settings, dict) else {}
-    return {k: src[k] for k in _SAFE_POLICY_KEYS if k in src}
+    snap = {k: src[k] for k in _SAFE_POLICY_KEYS if k in src}
+    if "ollama_endpoint" in snap:
+        import urllib.parse
+        parsed = urllib.parse.urlparse(str(snap["ollama_endpoint"] or "").strip())
+        host = (parsed.hostname or "").lower()
+        if (
+            parsed.scheme != "http"
+            or host not in {"127.0.0.1", "localhost", "::1"}
+            or parsed.username
+            or parsed.password
+            or parsed.query
+            or parsed.fragment
+            or parsed.path not in {"", "/"}
+        ):
+            snap.pop("ollama_endpoint", None)
+    return snap
 
 
 def _effective_settings(deps: SimpleNamespace, config: dict[str, Any]) -> dict[str, Any]:
