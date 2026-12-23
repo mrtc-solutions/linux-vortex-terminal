@@ -74,4 +74,9 @@ characters. `make preview` and `npm run preview` bind `127.0.0.1` only.
   requests via `webRequest.onBeforeRequest`.
 - **Known limits:** `secrets.json` is stored as owner-only (`0o600`) plaintext
   on disk (OS keyring integration is future work), and the hash-chained SQLite
-  audit log does not yet have an external tail-truncation anchor.
+  audit log does not yet have an external tail-truncation anchor. On hosts with
+  Ubuntu 24.04's default `kernel.apparmor_restrict_unprivileged_userns=1`,
+  Profile A/C namespace isolation fails closed (`BLOCKED_ISOLATION_UNAVAILABLE`)
+  rather than silently downgrading; install a narrow AppArmor `userns` profile
+  for `unshare`/`bwrap` (or configure the sysctl in dedicated test/CI hosts) to
+  enable kernel-isolated execution.
