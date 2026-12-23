@@ -575,7 +575,7 @@ def _extract_runtime_archive(archive: Path, asset_name: str, root: Path, job: di
             if source is None:
                 raise RuntimeError("The Ollama archive contained an unreadable runtime file.")
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-            mode = (stat.S_IMODE(member.mode) & 0o755) or 0o600
+            mode = (stat.S_IMODE(member.mode) & 0o700) or 0o600
             fd = os.open(target, flags, mode)
             remaining = int(member.size)
             try:

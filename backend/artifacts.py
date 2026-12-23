@@ -13,6 +13,7 @@ import os
 import re
 import stat
 import xml.etree.ElementTree as ET
+from xml.parsers import expat
 from pathlib import Path
 from typing import Any
 
@@ -101,10 +102,57 @@ def _read_path(raw_path: str) -> tuple[Path, bytes]:
         raise ArtifactError(f"artifact could not be read: {exc}") from exc
 
 
+_MAX_XML_DEPTH = 32
+_MAX_XML_ELEMENTS = 50_000
+
+
+def _validate_xml_safe(data: bytes) -> str | None:
+    """Reject DTDs, entity declarations, processing instructions, deep nesting,
+    non-UTF-8 BOMs, and element-count bombs before invoking ElementTree."""
+    if data.startswith((b"\xff\xfe", b"\xfe\xff", b"\x00\x00\xfe\xff", b"\xff\xfe\x00\x00")):
+        return "UTF-16/UTF-32 XML encodings are not accepted"
+    if b"<!DOCTYPE" in data.upper() or b"<!ENTITY" in data.upper():
+        return "DOCTYPE/entity declarations are not accepted"
+    parser = expat.ParserCreate("UTF-8")
+    depth = 0
+    count = 0
+
+    def _forbid(*_args: Any) -> None:
+        raise ValueError("unsafe XML declaration rejected")
+
+    def _start(_name: str, _attrs: dict[str, str]) -> None:
+        nonlocal depth, count
+        depth += 1
+        count += 1
+        if depth > _MAX_XML_DEPTH:
+            raise ValueError("XML nesting depth limit exceeded")
+        if count > _MAX_XML_ELEMENTS:
+            raise ValueError("XML element count limit exceeded")
+
+    def _end(_name: str) -> None:
+        nonlocal depth
+        depth -= 1
+
+    parser.StartDoctypeDeclHandler = _forbid
+    parser.EntityDeclHandler = _forbid
+    parser.UnparsedEntityDeclHandler = _forbid
+    parser.NotationDeclHandler = _forbid
+    parser.ExternalEntityRefHandler = _forbid
+    parser.ProcessingInstructionHandler = _forbid
+    parser.StartElementHandler = _start
+    parser.EndElementHandler = _end
+    try:
+        parser.Parse(data, True)
+    except (expat.ExpatError, ValueError) as exc:
+        return f"unsafe or invalid XML: {exc}"
+    return None
+
+
 def parse_nmap_xml(data: bytes, source: dict[str, Any]) -> dict[str, Any]:
     base = _base(source, data, "nmap-xml", "nmap.xml")
-    if b"<!DOCTYPE" in data.upper() or b"<!ENTITY" in data.upper():
-        base.update({"state": "tool_error", "error": "DOCTYPE/entity declarations are not accepted"})
+    unsafe_reason = _validate_xml_safe(data)
+    if unsafe_reason is not None:
+        base.update({"state": "tool_error", "error": unsafe_reason})
         return base
     try:
         root = ET.fromstring(data)

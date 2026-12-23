@@ -14,7 +14,10 @@ from __future__ import annotations
 
 import os
 import re
+import stat
+import sys
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -81,14 +84,33 @@ def _repo_root() -> Path:
 
 def _parse_env_file(path: Path) -> dict[str, str]:
     values: dict[str, str] = {}
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
-        if not path.is_file():
-            return values
-        raw = path.read_text(encoding="utf-8", errors="replace")
+        fd = os.open(path, flags)
     except OSError:
         return values
-    if len(raw) > 64 * 1024:
-        raw = raw[: 64 * 1024]
+    try:
+        details = os.fstat(fd)
+        if not stat.S_ISREG(details.st_mode):
+            return values
+        if details.st_uid != os.geteuid():
+            sys.stderr.write(f"[vortex-keys] ignoring {path.name}: file is not owned by the current user\n")
+            return values
+        if stat.S_IMODE(details.st_mode) & 0o077:
+            sys.stderr.write(f"[vortex-keys] ignoring {path.name}: permissions must be owner-only (0600)\n")
+            return values
+        raw_bytes = b""
+        limit = 64 * 1024
+        while len(raw_bytes) < limit:
+            chunk = os.read(fd, min(8192, limit - len(raw_bytes)))
+            if not chunk:
+                break
+            raw_bytes += chunk
+    except OSError:
+        return values
+    finally:
+        os.close(fd)
+    raw = raw_bytes.decode("utf-8", errors="replace")
     for line in raw.splitlines():
         if line.lstrip().startswith("#"):
             continue
@@ -150,36 +172,71 @@ def configured_slots() -> dict[str, bool]:
     return {name: bool(values.get(name)) for name in KNOWN_KEY_SLOTS}
 
 
+def _extra_redaction_values() -> list[str]:
+    extras: list[str] = []
+    sidecar_tok = os.environ.get("VORTEX_SIDECAR_TOKEN")
+    if sidecar_tok and len(sidecar_tok) >= 8:
+        extras.append(sidecar_tok)
+    try:
+        try:
+            from .. import secretstore as _secretstore
+        except ImportError:
+            try:
+                from backend import secretstore as _secretstore  # type: ignore
+            except ImportError:
+                import secretstore as _secretstore  # type: ignore
+        extras.extend(_secretstore._loaded_values_internal())
+    except Exception:
+        pass
+    return extras
+
+
 def redact_secrets(text: str) -> str:
-    """Strip any configured secret value, token, key pattern, password, or
-    private key out of text before transmission or display."""
+    """Strip any configured secret value, token, key pattern, password, cookie,
+    JWT, or private key out of text before transmission, auditing, or display."""
     out = str(text or "")
     if not out:
         return ""
-    # 1. Exact matches of all loaded secrets
-    for value in _load_values().values():
-        if value and len(value) >= 4 and value in out:
-            out = out.replace(value, "[REDACTED_SECRET]")
+    # 1. Exact and URL-encoded matches of all loaded provider/local/sidecar secrets
+    secret_values = list(_load_values().values()) + _extra_redaction_values()
+    for value in secret_values:
+        if value and len(value) >= 8:
+            if value in out:
+                out = out.replace(value, "[REDACTED_SECRET]")
+            encoded = urllib.parse.quote(value, safe="")
+            if encoded != value and encoded in out:
+                out = out.replace(encoded, "[REDACTED_SECRET]")
 
-    # 2. Authorization / Bearer tokens
-    out = re.sub(r"(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}", r"\1[REDACTED_TOKEN]", out)
-    out = re.sub(r"(Basic\s+)[A-Za-z0-9+/=]{8,}", r"\1[REDACTED_AUTH]", out)
+    # 2. Authorization / session headers and cookies
+    out = re.sub(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}", r"\1[REDACTED_TOKEN]", out)
+    out = re.sub(r"(?i)\b(Basic\s+)[A-Za-z0-9+/=]{8,}", r"\1[REDACTED_AUTH]", out)
+    out = re.sub(r"(?i)\b(Token\s+)[A-Za-z0-9._~+/=-]{8,}", r"\1[REDACTED_TOKEN]", out)
+    out = re.sub(r"(?i)((?:X-Vortex-Token|X-API-Key|Set-Cookie|Cookie)\s*[:=]\s*)[^\r\n]+", r"\1[REDACTED]", out)
 
     # 3. Query string key patterns
-    out = re.sub(r"([?&](?:key|api_key|apikey|token|secret|password)=)[^&\s]+", r"\1[REDACTED]", out, flags=re.IGNORECASE)
+    out = re.sub(r"([?&](?:key|api_key|apikey|token|secret|password|access_token)=)[^&\s]+", r"\1[REDACTED]", out, flags=re.IGNORECASE)
 
     # 4. JSON / header key-value patterns
-    out = re.sub(r'(["\']?(?:api[_-]?key|access[_-]?token|secret|password|auth[_-]?token)["\']?\s*[:=]\s*["\'])[^"\']+(["\'])',
+    out = re.sub(r'(["\']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password|auth[_-]?token|client[_-]?secret)["\']?\s*[:=]\s*["\'])[^"\']+(["\'])',
                  r'\1[REDACTED]\2', out, flags=re.IGNORECASE)
 
-    # 5. Common provider API key prefixes (e.g., sk-..., nvapi-..., gsk_..., AIzaSy...)
+    # 5. JWT tokens (compact JWS/JWE 3-part base64url)
+    out = re.sub(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b", "[REDACTED_JWT]", out)
+
+    # 6. Common provider API key prefixes (OpenAI, Anthropic, NVIDIA, Groq, Google, GitHub, HF, AWS, Slack)
+    out = re.sub(r"\b(sk-ant-[A-Za-z0-9_-]{20,})\b", "[REDACTED_ANTHROPIC_KEY]", out)
     out = re.sub(r"\b(sk-[A-Za-z0-9_-]{20,})\b", "[REDACTED_API_KEY]", out)
     out = re.sub(r"\b(nvapi-[A-Za-z0-9_-]{20,})\b", "[REDACTED_NVIDIA_KEY]", out)
     out = re.sub(r"\b(gsk_[A-Za-z0-9_-]{20,})\b", "[REDACTED_GROQ_KEY]", out)
     out = re.sub(r"\b(AIzaSy[A-Za-z0-9_-]{30,})\b", "[REDACTED_GOOGLE_KEY]", out)
+    out = re.sub(r"\b(github_pat_[A-Za-z0-9_]{22,})\b", "[REDACTED_GITHUB_TOKEN]", out)
+    out = re.sub(r"\b(gh[pousr]_[A-Za-z0-9]{20,})\b", "[REDACTED_GITHUB_TOKEN]", out)
+    out = re.sub(r"\b(hf_[A-Za-z0-9]{20,})\b", "[REDACTED_HF_TOKEN]", out)
+    out = re.sub(r"\b(AKIA[0-9A-Z]{16})\b", "[REDACTED_AWS_KEY]", out)
+    out = re.sub(r"\b(xox[baprs]-[A-Za-z0-9-]{16,})\b", "[REDACTED_SLACK_TOKEN]", out)
 
-    # 6. SSH and RSA/ECDSA/OpenSSH private keys
-    out = re.sub(r"-----BEGIN [A-Z ]+PRIVATE KEY-----[^-]+-----END [A-Z ]+PRIVATE KEY-----",
+    # 7. SSH, RSA, ECDSA, OpenSSH, and encrypted PEM private keys
+    out = re.sub(r"-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----.*?-----END [A-Z0-9 ]+PRIVATE KEY-----",
                  "[REDACTED_PRIVATE_KEY]", out, flags=re.DOTALL)
 
     return out

@@ -44,8 +44,14 @@ function attachWindowState(win) {
   }
 }
 
-function registerWindowControls(ipcMain, BrowserWindow) {
+function registerWindowControls(ipcMain, BrowserWindow, isTrustedEvent) {
+  const allow = event => {
+    if (typeof isTrustedEvent === 'function') return Boolean(isTrustedEvent(event));
+    if (event?.senderFrame && event?.sender?.mainFrame && event.senderFrame !== event.sender.mainFrame) return false;
+    return true;
+  };
   ipcMain.on(CONTROL_CHANNEL, (event, action) => {
+    if (!allow(event)) return;
     const win = BrowserWindow.fromWebContents(event.sender);
     if (!applyControl(win, action)) return;
     // Native state events normally send this too. Sending here also covers
@@ -53,6 +59,7 @@ function registerWindowControls(ipcMain, BrowserWindow) {
     sendState(win);
   });
   ipcMain.handle(STATE_CHANNEL, event => {
+    if (!allow(event)) throw new Error('untrusted renderer');
     const win = BrowserWindow.fromWebContents(event.sender);
     return stateOf(win);
   });

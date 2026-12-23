@@ -793,6 +793,14 @@ def _complete_cli(binary: str, model_path: str, prompt: str, tuning: dict[str, A
     ]
     if llamafile:
         argv.insert(1, "--cli")
+    try:
+        try:
+            from ..sandbox import wrap_with_no_new_privs
+        except ImportError:
+            from backend.sandbox import wrap_with_no_new_privs  # type: ignore
+        argv, _iso_controls = wrap_with_no_new_privs(argv)
+    except Exception:
+        pass
     proc = subprocess.Popen(  # noqa: S603 - absolute validated binary; typed argv
         argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, env=minimal_env(False), start_new_session=True, close_fds=True,

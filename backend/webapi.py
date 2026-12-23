@@ -80,7 +80,8 @@ _RATE_RULES = {
 def _rate_limited(client: str, rule: str) -> bool:
     limit, window = _RATE_RULES.get(rule, _RATE_RULES["default"])
     now = time.monotonic()
-    key = f"{rule}:{client or 'unknown'}"
+    safe_client = str(client or "unknown").strip()[:128] or "unknown"
+    key = f"{rule}:{safe_client}"
     with _RATE_LOCK:
         bucket = [t for t in _RATE_BUCKETS.get(key, []) if now - t < window]
         if len(bucket) >= limit:
@@ -588,8 +589,9 @@ def handle_request(method: str, path: str, body_bytes: bytes | None,
     if body_bytes:
         try:
             parsed = json.loads(body_bytes.decode("utf-8"))
-            if isinstance(parsed, dict):
-                body = parsed
+            if not isinstance(parsed, dict):
+                return _error(400, "bad_request", "body must be a JSON object")
+            body = parsed
         except (ValueError, UnicodeDecodeError):
             return _error(400, "bad_request", "body must be a JSON object")
 

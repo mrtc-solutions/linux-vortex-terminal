@@ -25,7 +25,7 @@ _SHELL_COMMAND = re.compile(
     r"|\.\s"
     r")"
 )
-_SHELL_DANGEROUS = re.compile(r"[`;$\\]|>\s*\S")
+_SHELL_DANGEROUS = re.compile(r"[`;$\\]|>\s*\S|\|\s*(?:sudo\s+)?(?:env\s+)?(?:ba|da|z|k|a)?sh\b", re.IGNORECASE)
 
 
 def _import(name: str):
@@ -39,9 +39,12 @@ def _import(name: str):
 
 def _section_commands_ollama(runtime: dict[str, Any]) -> list[str]:
     # Starter pulls match the curated MODEL_CATALOG exactly, so following the
-    # guide satisfies the app's own "missing core models" check.
+    # guide satisfies the app's own "missing core models" check. Never emit
+    # unreviewed pipe-to-shell installers; point operators to the verified
+    # in-app installer (release size + SHA-256) or official download page.
     return [
-        "curl -fsSL https://ollama.com/install.sh | sh",
+        "# Use Vortex Terminal's verified in-app installer: MODELS -> Local model runtime -> INSTALL OLLAMA",
+        "# (verifies release size and SHA-256). Manual download: https://ollama.com/download",
         "ollama pull qwen2.5:3b         # primary local model (conversation, planning, analysis)",
         "# optional extras: ollama pull llama3.2:3b / qwen3:4b / phi4-mini:3.8b / gemma3:4b",
     ]

@@ -115,7 +115,7 @@ assert.deepStrictEqual([...fs.readFileSync(iconPng).subarray(0, 8)], [0x89, 0x50
 assert.ok(main.includes("assets', 'icons', 'vortex.png'"), 'Electron BrowserWindow must load the real Vortex icon');
 assert.ok(main.includes('nativeImage'), 'Electron icon is a real nativeImage, not a placeholder');
 assert.ok(main.includes('frame: false'), 'custom title bar must own the frameless Electron window');
-assert.ok(main.includes('registerWindowControls(ipcMain, BrowserWindow)'));
+assert.ok(main.includes('registerWindowControls(ipcMain, BrowserWindow, isTrustedIpcEvent)'));
 assert.ok(main.includes('SIDECAR_BOOT_TIMEOUT_MS'), 'sidecar startup must have a deadline');
 assert.ok(main.includes('SIDECAR_BOOT_OUTPUT_LIMIT'), 'sidecar startup output must be bounded');
 assert.ok(main.includes('setWindowOpenHandler'), 'unexpected popup creation must be denied');

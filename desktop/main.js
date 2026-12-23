@@ -8,6 +8,7 @@ const path = require('path');
 const { attachWindowState, registerWindowControls } = require('./window-controls');
 const {
   isAllowedApiRequest,
+  isAllowedRendererRequest,
   isDirectRendererRequest,
   isExternalWebUrl,
   isSidecarDownloadUrl,
@@ -22,6 +23,19 @@ if (process.platform !== 'linux') {
 const SIDECAR_BOOT_TIMEOUT_MS = 15000;
 const SIDECAR_BOOT_OUTPUT_LIMIT = 64 * 1024;
 const SIDECAR_STOP_TIMEOUT_MS = 10000;
+const MAX_IPC_BODY_BYTES = 2 * 1024 * 1024;
+const STRIPPED_SIDECAR_ENV = [
+  'VORTEX_SIDECAR_TOKEN',
+  'LD_PRELOAD',
+  'LD_LIBRARY_PATH',
+  'PYTHONPATH',
+  'PYTHONHOME',
+  'PYTHONINSPECT',
+  'PYTHONSTARTUP',
+  'PYTHONUSERBASE',
+  'NODE_OPTIONS',
+  'ELECTRON_RUN_AS_NODE'
+];
 
 let sidecar;
 let sidecarUrl;
@@ -30,6 +44,21 @@ let stoppingSidecar = false;
 let quitting = false;
 const trustedWebContents = new Set();
 const capability = crypto.randomBytes(32).toString('hex');
+
+function isTrustedIpcEvent(event) {
+  if (!event || !event.sender || !trustedWebContents.has(event.sender.id)) return false;
+  if (event.senderFrame && event.sender.mainFrame && event.senderFrame !== event.sender.mainFrame) return false;
+  return sameSidecarUrl(event.senderFrame?.url || '', sidecarUrl);
+}
+
+function resolvePythonExecutable() {
+  const configured = typeof process.env.PYTHON === 'string' ? process.env.PYTHON.trim() : '';
+  if (!configured) return 'python3';
+  if (/[\u0000-\u001f\u007f\s]/.test(configured)) {
+    throw new Error('invalid PYTHON executable override');
+  }
+  return configured;
+}
 
 function terminateChild(child) {
   if (!child || child.exitCode !== null || child.signalCode !== null) return;
@@ -45,12 +74,19 @@ function terminateChild(child) {
 function startSidecar() {
   return new Promise((resolve, reject) => {
     const root = path.resolve(__dirname, '..');
-    const child = spawn(process.env.PYTHON || 'python3', [path.join(root, 'backend', 'vortex_backend.py'), '--host', '127.0.0.1', '--port', '0'], {
+    const childEnv = { ...process.env };
+    for (const key of STRIPPED_SIDECAR_ENV) delete childEnv[key];
+    const pythonExec = resolvePythonExecutable();
+    const child = spawn(pythonExec, [path.join(root, 'backend', 'vortex_backend.py'), '--host', '127.0.0.1', '--port', '0', '--token-stdin'], {
       cwd: root,
-      env: { ...process.env, VORTEX_SIDECAR_TOKEN: capability },
-      stdio: ['ignore', 'pipe', 'pipe']
+      env: childEnv,
+      stdio: ['pipe', 'pipe', 'pipe']
     });
     sidecar = child;
+    if (child.stdin) {
+      child.stdin.on('error', () => { /* sidecar may exit before draining stdin */ });
+      child.stdin.end(`${capability}\n`);
+    }
     let settled = false;
     let bootFailed = false;
     let buffer = '';
@@ -109,10 +145,17 @@ function startSidecar() {
 async function sidecarRequest(route, options = {}) {
   const method = String(options.method || 'GET').toUpperCase();
   if (!isAllowedApiRequest(route, method)) throw new Error('sidecar route or method is not exposed to the renderer');
+  let encodedBody;
+  if (options.body !== undefined) {
+    encodedBody = JSON.stringify(options.body);
+    if (typeof encodedBody !== 'string' || Buffer.byteLength(encodedBody, 'utf8') > MAX_IPC_BODY_BYTES) {
+      throw new Error('IPC request body exceeds the safety limit');
+    }
+  }
   const response = await fetch(`${sidecarUrl}${route}`, {
     method,
     headers: { 'Content-Type': 'application/json', 'X-Vortex-Token': capability },
-    body: options.body === undefined ? undefined : JSON.stringify(options.body)
+    body: encodedBody
   });
   const payload = await response.json();
   if (!response.ok) throw new Error(payload.error?.message || `Sidecar request failed (${response.status})`);
@@ -232,7 +275,7 @@ async function establishRendererSession() {
       value,
       httpOnly: true,
       sameSite: 'strict',
-      secure: false,
+      secure: sidecarUrl.startsWith('https://'),
       expirationDate: Math.floor(Date.now() / 1000) + 28800
     });
   } catch (error) {
@@ -244,9 +287,9 @@ async function establishRendererSession() {
 
 app.whenReady().then(async () => {
   await startSidecar();
-  registerWindowControls(ipcMain, BrowserWindow);
+  registerWindowControls(ipcMain, BrowserWindow, isTrustedIpcEvent);
   ipcMain.handle('vortex-request', (event, route, options = {}) => {
-    if (!trustedWebContents.has(event.sender.id) || !sameSidecarUrl(event.senderFrame?.url || '', sidecarUrl)) throw new Error('untrusted renderer');
+    if (!isTrustedIpcEvent(event)) throw new Error('untrusted renderer');
     const method = String(options?.method || 'GET').toUpperCase();
     if (!isAllowedApiRequest(route, method)) throw new Error('invalid sidecar capability request');
     return sidecarRequest(route, { method, body: options?.body });
@@ -254,6 +297,9 @@ app.whenReady().then(async () => {
 
   session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false));
   session.defaultSession.setPermissionCheckHandler(() => false);
+  session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
+    callback({ cancel: !isAllowedRendererRequest(details.url, sidecarUrl) });
+  });
   session.defaultSession.webRequest.onBeforeSendHeaders({ urls: [`${sidecarUrl}/*`] }, (details, callback) => {
     if (trustedWebContents.has(details.webContentsId) && isDirectRendererRequest(details.url, sidecarUrl, details.method)) {
       details.requestHeaders['X-Vortex-Token'] = capability;

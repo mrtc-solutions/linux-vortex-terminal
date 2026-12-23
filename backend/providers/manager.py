@@ -153,16 +153,42 @@ def _now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects so credentials and requests cannot pivot off-origin."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ProviderError("provider_error", f"HTTP redirect ({code}) refused")
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _validate_outbound_url(url: str) -> None:
+    parsed = urllib.parse.urlsplit(str(url or ""))
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if scheme == "https" and host:
+        if parsed.username or parsed.password:
+            raise ProviderError("provider_error", "provider URL must not embed credentials")
+        return
+    if scheme == "http" and host in {"127.0.0.1", "localhost", "::1"}:
+        if parsed.username or parsed.password:
+            raise ProviderError("provider_error", "provider URL must not embed credentials")
+        return
+    raise ProviderError("provider_error", "provider URL must use HTTPS (or loopback HTTP)")
+
+
 def _http_json(url: str, *, method: str = "GET", headers: dict[str, str] | None = None,
                body: dict[str, Any] | None = None, timeout: float = 20.0) -> tuple[int, Any]:
     """Bounded HTTP+JSON call. Raises ProviderError with a classified kind."""
+    _validate_outbound_url(url)
     payload = json.dumps(body).encode("utf-8") if body is not None else None
     request_headers = {"Content-Type": "application/json", "Accept": "application/json",
                        "User-Agent": "vortex-terminal/0.3"}
     request_headers.update(headers or {})
     request = urllib.request.Request(url, data=payload, method=method, headers=request_headers)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _NO_REDIRECT_OPENER.open(request, timeout=timeout) as response:
             raw = response.read(_MAX_RESPONSE_BYTES + 1)
             if len(raw) > _MAX_RESPONSE_BYTES:
                 raise ProviderError("provider_error", "response exceeded the size limit")

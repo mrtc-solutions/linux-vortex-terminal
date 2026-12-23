@@ -48,16 +48,26 @@ def _wordlist_permitted(resolved: Path) -> bool:
 
 def _http_url(targets: list[str]) -> str | None:
     for target in targets:
+        if not isinstance(target, str):
+            continue
+        if any(ord(ch) <= 0x20 or ord(ch) == 0x7f for ch in target):
+            continue
         if target.lower().startswith(("http://", "https://")):
-            return target
+            parsed = urlparse(target)
+            if parsed.hostname and not parsed.username and not parsed.password:
+                return target
     return None
 
 
 def _hostname(targets: list[str]) -> str | None:
     for target in targets:
+        if not isinstance(target, str):
+            continue
+        if target.startswith("-") or any(ord(ch) <= 0x20 or ord(ch) == 0x7f for ch in target):
+            continue
         parsed = urlparse(target if "://" in target else f"//{target}")
         host = parsed.hostname
-        if host and not host.replace(".", "").isdigit() and ":" not in host:
+        if host and not host.startswith("-") and not host.replace(".", "").isdigit() and ":" not in host:
             return host
         if HOSTISH.match(target) and "/" not in target and ":" not in target:
             return target.lower()
@@ -68,6 +78,8 @@ HOSTISH = re.compile(r"^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$"
 
 
 def _inspect_wordlist(raw: str) -> dict[str, Any] | None:
+    if not isinstance(raw, str) or not raw or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in raw):
+        return None
     path = Path(raw).expanduser()
     try:
         resolved = path.resolve(strict=True)
@@ -75,6 +87,8 @@ def _inspect_wordlist(raw: str) -> dict[str, Any] | None:
     except OSError:
         return None
     if not resolved.is_file() or not stat.S_ISREG(st.st_mode):
+        return None
+    if st.st_uid not in (0, os.geteuid()):
         return None
     mode = stat.S_IMODE(st.st_mode)
     if mode & 0o022:

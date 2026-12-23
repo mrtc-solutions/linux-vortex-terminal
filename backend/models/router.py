@@ -992,6 +992,17 @@ def _chat(endpoint: str, model: str, body: dict[str, Any], timeout: int) -> dict
     return {"content": content, "latency_ms": elapsed, "done": payload.get("done"), "done_reason": payload.get("done_reason")}
 
 
+def _redact_for_model(text: str) -> str:
+    try:
+        try:
+            from ..providers import keys as _keys
+        except ImportError:
+            from backend.providers import keys as _keys  # type: ignore
+        return _keys.redact_secrets(text)
+    except Exception:
+        return text
+
+
 def _consult_one(model: str, role: str, request: str, evidence: dict[str, Any], route: dict[str, Any], settings: dict[str, Any], endpoint: str) -> dict[str, Any]:
     role_goal = {
         "primary": "Explain the plan or observed evidence accurately and concisely.",
@@ -1005,12 +1016,12 @@ def _consult_one(model: str, role: str, request: str, evidence: dict[str, Any], 
         "Return compact JSON with keys fact_summary, meaning, unknowns, next_steps, caution, status_alignment. "
         + role_goal
     )
-    user = json.dumps({
+    user = _redact_for_model(json.dumps({
         "request": request,
         "role": role,
         "route": {"phase": route.get("phase"), "reason": route.get("reason")},
         "evidence": evidence,
-    }, sort_keys=True)
+    }, sort_keys=True))
     body = {
         "model": model,
         "stream": False,
@@ -1063,12 +1074,12 @@ def _consult_gguf(model: str, role: str, request: str, evidence: dict[str, Any],
         "Return compact JSON with keys fact_summary, meaning, unknowns, next_steps, caution, status_alignment. "
         + role_goal
     )
-    user = json.dumps({
+    user = _redact_for_model(json.dumps({
         "request": request,
         "role": role,
         "route": {"phase": route.get("phase"), "reason": route.get("reason")},
         "evidence": evidence,
-    }, sort_keys=True)
+    }, sort_keys=True))
     try:
         timeout = max(2, min(int(settings.get("gguf_timeout_seconds", 20)), 120))
     except (TypeError, ValueError):
@@ -1107,12 +1118,12 @@ def _consult_llamafile(model: str, role: str, request: str, evidence: dict[str, 
         "Return compact JSON with keys fact_summary, meaning, unknowns, next_steps, caution, status_alignment. "
         + role_goal
     )
-    user = json.dumps({
+    user = _redact_for_model(json.dumps({
         "request": request,
         "role": role,
         "route": {"phase": route.get("phase"), "reason": route.get("reason")},
         "evidence": evidence,
-    }, sort_keys=True)
+    }, sort_keys=True))
     try:
         timeout = max(2, min(int(settings.get("llamafile_timeout_seconds", 20)), 120))
     except (TypeError, ValueError):
@@ -1270,6 +1281,20 @@ def advise(request: str, *, plan: dict[str, Any] | None = None, operation: dict[
         _record_latency = None  # type: ignore
     endpoint = str(local.get("endpoint") or "")
     evidence = evidence_payload(request, plan=plan, operation=operation, phase=phase)
+    injection_signals: list[str] = []
+    try:
+        try:
+            from . import prompt_guard as _pg
+        except ImportError:
+            try:
+                from models import prompt_guard as _pg  # type: ignore
+            except ImportError:
+                from backend.models import prompt_guard as _pg  # type: ignore
+        injection_signals = _pg.scan_evidence_for_injection(evidence)
+    except Exception:
+        injection_signals = []
+    if injection_signals:
+        base["prompt_injection_signals"] = injection_signals
     # Plan-phase advisory runs synchronously inside the conversation turn, so it
     # is bounded more tightly than the post-execution interpret phase, which
     # already runs on the operation worker thread.
@@ -1356,7 +1381,7 @@ def advise(request: str, *, plan: dict[str, Any] | None = None, operation: dict[
         ),
     }
     effective_provider = str((responded[0] if responded else {}).get("provider") or "ollama")
-    return {
+    out = {
         "provider": effective_provider if effective_provider in {"llamafile", "gguf"} else "ollama",
         "phase": phase,
         "state": "responded" if any(item.get("state") == "responded" for item in responses) else "unavailable",
@@ -1368,6 +1393,9 @@ def advise(request: str, *, plan: dict[str, Any] | None = None, operation: dict[
         "fallback": fallback,
         "message": message,
     }
+    if injection_signals:
+        out["prompt_injection_signals"] = injection_signals
+    return out
 
 
 def benchmark_local_ai(settings: dict[str, Any] | None = None) -> dict[str, Any]:

@@ -842,9 +842,17 @@ def server_start(model: str | None = None, settings: dict[str, Any] | None = Non
             argv = [runner, *model_arg, "--server", "--host", "127.0.0.1", "--port", str(port),
                    "--nobrowser", "-ngl", "99" if gpu else "0"]
             try:
+                try:
+                    from ..sandbox import wrap_with_no_new_privs
+                except ImportError:
+                    from backend.sandbox import wrap_with_no_new_privs  # type: ignore
+                argv, _iso_controls = wrap_with_no_new_privs(argv)
+            except Exception:
+                pass
+            try:
                 proc = subprocess.Popen(
                     argv, shell=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    stdin=subprocess.DEVNULL, env=minimal_env(False), start_new_session=True,
+                    stdin=subprocess.DEVNULL, env=minimal_env(False), start_new_session=True, close_fds=True,
                 )
             except OSError as exc:
                 raise PolicyError(f"llamafile server failed to start: {exc.strerror or exc}")

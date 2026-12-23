@@ -23,7 +23,19 @@ for entry in (_ROOT, _BACKEND):
 os.environ.setdefault("VORTEX_CONFIG_DIR", "/tmp/vortex")
 os.environ.setdefault("VORTEX_RUNTIME", "WEB_CLOUD")
 
-from webapi import handle_request  # noqa: E402
+from webapi import MAX_BODY_BYTES, handle_request  # noqa: E402
+
+
+def _security_headers(handler: BaseHTTPRequestHandler) -> None:
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    handler.send_header("X-Frame-Options", "DENY")
+    handler.send_header("Referrer-Policy", "no-referrer")
+    handler.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
+    handler.send_header("Cross-Origin-Opener-Policy", "same-origin")
+    handler.send_header("Cross-Origin-Resource-Policy", "same-origin")
+    handler.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+    handler.send_header("X-Vortex-Runtime", "WEB_CLOUD")
 
 
 def _original_path(raw_path: str, headers) -> str:
@@ -52,8 +64,17 @@ class handler(BaseHTTPRequestHandler):  # noqa: N801 (Vercel naming contract)
                 length = int(self.headers.get("content-length") or 0)
             except ValueError:
                 length = 0
+            if length > MAX_BODY_BYTES:
+                data = json.dumps({"error": {"code": "payload_too_large", "message": "Request body exceeds maximum size."}}).encode("utf-8")
+                self.send_response(413)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                _security_headers(self)
+                self.end_headers()
+                self.wfile.write(data)
+                return
             if length > 0:
-                body = self.rfile.read(min(length, 128 * 1024))
+                body = self.rfile.read(length)
         path = _original_path(self.path, self.headers)
         try:
             status, payload = handle_request(method, path, body, self._client_ip())
@@ -65,8 +86,7 @@ class handler(BaseHTTPRequestHandler):  # noqa: N801 (Vercel naming contract)
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Vortex-Runtime", "WEB_CLOUD")
+        _security_headers(self)
         self.end_headers()
         self.wfile.write(data)
 

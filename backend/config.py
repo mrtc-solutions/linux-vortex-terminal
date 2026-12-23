@@ -114,7 +114,7 @@ def _load_settings_unlocked() -> dict[str, Any]:
                         continue
         except (OSError, ValueError):
             pass
-    env_offline = os.environ.get("VORTEX_OFFLINE")
+    env_offline = str(os.environ.get("VORTEX_OFFLINE") or "").strip().lower()
     if env_offline in {"1", "true", "yes"}:
         data["offline"] = True
     if data.get("profile") not in {"safe", "standard", "expert"}:
@@ -154,6 +154,8 @@ def _load_settings_unlocked() -> dict[str, Any]:
         from backend.models.router import DEFAULT_OLLAMA, loopback_http_endpoint
     canonical_endpoint = loopback_http_endpoint(str(data.get("ollama_endpoint") or ""), default="")
     data["ollama_endpoint"] = canonical_endpoint or DEFAULT_OLLAMA
+    raw_llamafile_ep = str(data.get("llamafile_endpoint") or "").strip()
+    data["llamafile_endpoint"] = loopback_http_endpoint(raw_llamafile_ep, default="") if raw_llamafile_ep else ""
     return data
 
 
@@ -194,6 +196,8 @@ def save_settings(updates: dict[str, Any]) -> dict[str, Any]:
         current["gguf_threads"] = max(1, min(int(current.get("gguf_threads") or 4), 8))
         current["gguf_timeout_seconds"] = max(2, min(int(current.get("gguf_timeout_seconds") or 20), 120))
         current["models_dir"] = str(current.get("models_dir") or "")[:300]
+        current["remote_desktop_idle_seconds"] = max(60, min(int(current.get("remote_desktop_idle_seconds") or 900), 86400))
+        current["remote_desktop_max_sessions"] = max(1, min(int(current.get("remote_desktop_max_sessions") or 4), 16))
         # Migrate the legacy "0m" keep-alive default (never user-selectable):
         # immediate unload forces a full model reload every turn on slow CPUs.
         if str(current.get("model_keepalive") or "").strip() in {"", "0", "0m", "0s"}:
@@ -210,5 +214,7 @@ def save_settings(updates: dict[str, Any]) -> dict[str, Any]:
             from backend.models.router import DEFAULT_OLLAMA, loopback_http_endpoint
         canonical_endpoint = loopback_http_endpoint(str(current.get("ollama_endpoint") or ""), default="")
         current["ollama_endpoint"] = canonical_endpoint or DEFAULT_OLLAMA
+        raw_llamafile_ep = str(current.get("llamafile_endpoint") or "").strip()
+        current["llamafile_endpoint"] = loopback_http_endpoint(raw_llamafile_ep, default="") if raw_llamafile_ep else ""
         atomic_write(path, canonical(current), mode=0o600)
         return current

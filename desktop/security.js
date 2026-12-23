@@ -61,6 +61,21 @@ const POST_ROUTES = [
   new RegExp(`^/api/agent/runs/${SAFE_ID}/(?:approve|stop)$`)
 ];
 
+function decodeFully(rawPath, maxPasses = 3) {
+  let current = String(rawPath || '');
+  for (let i = 0; i < maxPasses; i++) {
+    let next;
+    try {
+      next = decodeURIComponent(current);
+    } catch (_) {
+      return null;
+    }
+    if (next === current) return current;
+    current = next;
+  }
+  return current.includes('%') ? null : current;
+}
+
 function parseRelativeRoute(route) {
   if (typeof route !== 'string' || route.length === 0 || route.length > MAX_ROUTE_LENGTH) return null;
   if (!route.startsWith('/api/') || /[\\\u0000-\u001f\u007f]/.test(route) || route.includes('#')) return null;
@@ -71,12 +86,8 @@ function parseRelativeRoute(route) {
     return null;
   }
   if (parsed.origin !== 'http://vortex.invalid') return null;
-  let pathname;
-  try {
-    pathname = decodeURIComponent(parsed.pathname);
-  } catch (_) {
-    return null;
-  }
+  const pathname = decodeFully(parsed.pathname);
+  if (pathname === null) return null;
   if (pathname.includes('..') || /[\u0000-\u001f\u007f\\]/.test(pathname)) return null;
   return { pathname, search: parsed.search };
 }
@@ -110,7 +121,8 @@ function sameSidecarUrl(rawUrl, sidecarUrl) {
 function isSidecarDownloadUrl(rawUrl, sidecarUrl) {
   if (!sameSidecarUrl(rawUrl, sidecarUrl)) return false;
   try {
-    const pathname = decodeURIComponent(new URL(rawUrl).pathname);
+    const pathname = decodeFully(new URL(rawUrl).pathname);
+    if (pathname === null || pathname.includes('..') || /[\u0000-\u001f\u007f\\]/.test(pathname)) return false;
     return /^\/api\/(?:mobile\/apk\/download|desktop\/deb\/download)$/.test(pathname) ||
       new RegExp(`^/api/reports/${SAFE_ID}/download$`).test(pathname) ||
       new RegExp(`^/api/reports/assessment/${SAFE_ID}$`).test(pathname) ||
@@ -124,7 +136,8 @@ function isSidecarDownloadUrl(rawUrl, sidecarUrl) {
 function isDirectRendererRequest(rawUrl, sidecarUrl, method = 'GET') {
   if (!sameSidecarUrl(rawUrl, sidecarUrl) || String(method).toUpperCase() !== 'GET') return false;
   try {
-    const pathname = decodeURIComponent(new URL(rawUrl).pathname);
+    const pathname = decodeFully(new URL(rawUrl).pathname);
+    if (pathname === null || pathname.includes('..') || /[\u0000-\u001f\u007f\\]/.test(pathname)) return false;
     return pathname === '/' || pathname === '/index.html' || pathname.startsWith('/assets/') ||
       pathname === '/api/aiops/stream' ||
       new RegExp(`^/api/operations/${SAFE_ID}/stream$`).test(pathname) ||
@@ -137,9 +150,21 @@ function isDirectRendererRequest(rawUrl, sidecarUrl, method = 'GET') {
   }
 }
 
+function isAllowedRendererRequest(rawUrl, sidecarUrl) {
+  if (typeof rawUrl !== 'string' || rawUrl.length === 0) return false;
+  if (rawUrl.startsWith('data:image/')) return true;
+  try {
+    if (rawUrl.startsWith('blob:')) return rawUrl.startsWith(`blob:${sidecarOrigin(sidecarUrl)}/`);
+  } catch (_) {
+    return false;
+  }
+  return sameSidecarUrl(rawUrl, sidecarUrl);
+}
+
 function isExternalWebUrl(rawUrl) {
   try {
-    return new URL(rawUrl).protocol === 'https:';
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === 'https:' && !parsed.username && !parsed.password;
   } catch (_) {
     return false;
   }
@@ -160,6 +185,7 @@ function parseBootInfo(line) {
 module.exports = Object.freeze({
   MAX_ROUTE_LENGTH,
   isAllowedApiRequest,
+  isAllowedRendererRequest,
   isDirectRendererRequest,
   isExternalWebUrl,
   isSidecarDownloadUrl,
