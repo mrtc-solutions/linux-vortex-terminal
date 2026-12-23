@@ -97,6 +97,123 @@ Controlling a user's real Linux host from the web app would require an optional,
 
 ---
 
+## Local AI Stack (llamafile → GGUF → Ollama → Council)
+
+Beyond the cloud providers above, local mode has its own advisory stack
+(`backend/models/`). Models **only advise** — they never add argv, authorize
+execution, or contact a non-loopback endpoint. Router order is:
+
+```text
+llamafile (loopback server) → GGUF-direct → Ollama (loopback) → agent council → deterministic core
+```
+
+* **llamafile** (`backend/models/llamafile.py`): pinned Mozilla llamafile
+  single-binary local LLM, GitHub-digest + SHA-256 verified install,
+  loopback-only OpenAI-compatible server, GGUF/fused-model import.
+* **GGUF-direct** (`backend/models/gguf.py`): operator-kept `*.gguf` files
+  (default `~/linux-vortex-terminal/models`; curated
+  `Llama-3.2-3B-Instruct-Q4_K_M.gguf` fast/primary and
+  `Qwen2.5-3B-Instruct-Q4_K_M.gguf` planner/specialist), served via
+  llama-cpp-python or `llama-cli`. Host-aware tuning (see Low-spec below).
+* **Ollama** (`backend/models/manager.py`): user-space, checksum-verified,
+  loopback-only install (no root, no `curl | sh`), start/stop, and a
+  model-pool download manager with progress, cancel, and post-pull
+  verification. Primary model: `qwen2.5:3b` on `http://127.0.0.1:11434`.
+* **Fuzzy routing** (`backend/models/fuzzy.py`): blends provider
+  availability, latency EWMA, RAM pressure, and phase fit; every real call
+  feeds back, so a slow/failing primary yields to the next provider.
+* **Universal assistance** (`backend/models/assist.py`): best-effort
+  `ai_hint` on plan / explain / palette / search / dashboard / assets /
+  health / deps / replan / report / memory / engagement / session /
+  interpret / verify / error paths. Advisory only — nothing blocks and
+  nothing breaks without a model.
+
+`GET /api/ollama`, `GET /api/models/gguf`, `GET /api/llamafile`,
+`POST /api/assist`, `GET /api/assist/coverage` expose this state honestly.
+
+---
+
+## Agent Mode (goal-directed runs)
+
+`backend/agent_mode.py` runs a bounded, fully visible loop over the existing
+reviewed orchestration: **think → plan → Guardian → execute → observe**, until
+the goal is verified or a step/time budget stops the run. Thinking rides the
+local stack llamafile-first with GGUF/Ollama fallback (tight timeouts); every
+proposal is grounded through deterministic planning — model text never becomes
+shell. Guardian-`auto` steps run while anything else pauses for exact-step
+approval. One run at a time, with a stable repeat-guard, stop/resume, SSE
+transcript streaming (`/api/agent/*`), and an honest `needs_model` refusal
+when no local model is healthy. See `docs/AGENT_MODE.md`.
+
+---
+
+## Remote Desktop (VNC / RFB, local runtime only)
+
+`backend/remote_desktop.py` bridges authorized VNC/RFB endpoints into the
+workbench over WebSocket (noVNC in the React shell). Sessions are
+engagement-scoped: the endpoint is resolved once, authorized against
+declared scope/exclusions, probed for RFB compatibility, and only then
+bridged. Tickets travel in the WebSocket handshake header (never the URL).
+RDP, clipboard/file/audio redirection, and recording are **not** implemented.
+
+---
+
+## Packaging: Linux `.deb`, APT repository, Android APK
+
+* **`.deb`** (`backend/debbuild.py`, `packaging/deb/build.sh`): real Debian
+  package built from the live tree; `vortex desktop deb` / `POST
+  /api/desktop/deb`.
+* **APT repository** (`packaging/deb/make-repo.sh`,
+  `packaging/deb/install-repo.sh`, `vortex desktop repo`): deterministic
+  pool + hashed `Release`, optional GPG signing, world-readable staging so
+  apt's unprivileged `_apt` user can traverse it; `sudo apt install
+  linux-vortex-terminal` resolves by name.
+* **Android APK** (`backend/mobile/apkbuild.py`, `backend/mobile/axml.py`,
+  `backend/mobile/dexwrite.py`): hand-written binary `AndroidManifest.xml`
+  + Dalvik `classes.dex` WebView client, JAR-signed (OpenSSL CMS), synced
+  from the live frontend; `vortex mobile apk` / `POST /api/mobile/apk`.
+  No iOS build exists (Apple signing cannot be produced on Linux).
+
+---
+
+## Low-Spec Hardware: 2-core / 2 GHz / 4 GB (recent fix)
+
+The latest work targets validation and everyday use on a **2-core, ~2 GHz,
+4 GB RAM, swapless** Linux host. The old launcher sized the Vite V8 heap
+from free RAM and could permit a ~3 GB heap on a 4 GB desktop, leaving too
+little for the OS, browser, and Electron — Vite was then OOM-killed at
+`src/main.tsx`. The fix:
+
+* **Fixed build heap, not free-RAM scaling:** `scripts/start.js` caps the
+  build at a fixed **512 MiB** V8 old-space (verified repeatedly on the
+  target hardware), never overriding an explicit operator `NODE_OPTIONS`
+  setting. A new build is declined below **768 MiB** available memory
+  (Linux `MemAvailable` plus the actual cgroup hierarchy's remaining
+  budget), and an OOM-killed build is retried **once at 384 MiB**.
+  `scripts/ensure-dist.js` shares the retry and falls back honestly to the
+  last good bundle / legacy UI when a build cannot run.
+* **Leaner build:** `vite.config.ts` disables sourcemaps and the gzip-size
+  pass the single-file bundle never needed.
+* **Model tuning for the host:** GGUF defaults are host-tiered
+  (`backend/models/gguf.py`): 2 GB / ~2 GHz → 512-token context, 2 threads,
+  mmap weights; 8 GB → 2048 ctx, ≤4 threads; operator settings always win.
+  The Ollama router likewise picks 2048 context on small hosts.
+* **Short advisory timeouts so the UI never stalls:** per-function hints in
+  `backend/models/assist.py` clamp `model_timeout_seconds` to ≤8 s and
+  `gguf_timeout_seconds` to ≤10 s; the plan phase is bounded to one primary
+  model at ≤6 s (`backend/models/router.py`), and the fuzzy router treats
+  <4 s as fast, 4–15 s as ok, >15 s as slow on a 2 GHz CPU.
+* **Honest timeouts everywhere:** the React API client reports `timeout`
+  (with the elapsed budget) instead of mislabeling slow answers as
+  `network` errors; GGUF inference errors are no longer converted into
+  timeouts and waits are bounded with orphan detachment.
+
+See `docs/STATUS.md` (2026-09-20 validation: 644 Python tests + 11 JS
+suites, `final_gates.py` 10/10, builds at both the 512 MiB and 384 MiB
+caps) and `tests/test_start.js` for the OOM-retry regression tests.
+
+---
+
 ## AI Architecture
 
 ```text
