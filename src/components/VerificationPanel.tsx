@@ -2,7 +2,7 @@
    Final answer remains the main focus; this panel exposes the real claim
    ledger, evidence trail, deterministic checks and human feedback.
    No green "verified" indicator is ever shown merely because models agree. */
-import React, { useState } from 'react';
+import { useState } from 'react';
 import { ChevronDown, ChevronRight, ShieldCheck, FileText, Scale, AlertTriangle, ThumbsUp, ThumbsDown } from 'lucide-react';
 import { VerificationRecord, VerificationClaim, VerificationEvidenceItem } from '../types/terminal';
 import { apiPost, JsonRecord } from '../services/vortexApi';
