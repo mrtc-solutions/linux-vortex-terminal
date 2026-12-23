@@ -3977,7 +3977,7 @@ class ExecutionManager:
         try:
             from .security import network_guard as net_guard_mod
         except ImportError:
-            from backend.security import network_guard as net_guard_mod  # type: ignore
+            from security import network_guard as net_guard_mod  # type: ignore
         isolation_mgr = sandbox_mod.IsolationManager()
         privileged_approved = (
             record.get("privilege") in ("sudo-os-authenticated", "root")

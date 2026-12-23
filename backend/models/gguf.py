@@ -797,7 +797,10 @@ def _complete_cli(binary: str, model_path: str, prompt: str, tuning: dict[str, A
         try:
             from ..sandbox import wrap_with_no_new_privs
         except ImportError:
-            from backend.sandbox import wrap_with_no_new_privs  # type: ignore
+            try:
+                from sandbox import wrap_with_no_new_privs  # type: ignore
+            except ImportError:
+                from backend.sandbox import wrap_with_no_new_privs  # type: ignore
         argv, _iso_controls = wrap_with_no_new_privs(argv)
     except Exception:
         pass

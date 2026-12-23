@@ -17,13 +17,23 @@ from backend.workspace import Workspace
 class VortexSecurityTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self._prev_data_dir = os.environ.get("VORTEX_DATA_DIR")
+        self._prev_cfg_dir = os.environ.get("VORTEX_CONFIG_DIR")
         os.environ["VORTEX_DATA_DIR"] = self.tmp.name
+        os.environ.pop("VORTEX_CONFIG_DIR", None)
         self.store = Store(Path(self.tmp.name) / "vortex.db")
         self.workspace = Workspace(self.store)
 
     def tearDown(self):
         self.tmp.cleanup()
-        os.environ.pop("VORTEX_DATA_DIR", None)
+        if self._prev_data_dir is None:
+            os.environ.pop("VORTEX_DATA_DIR", None)
+        else:
+            os.environ["VORTEX_DATA_DIR"] = self._prev_data_dir
+        if self._prev_cfg_dir is None:
+            os.environ.pop("VORTEX_CONFIG_DIR", None)
+        else:
+            os.environ["VORTEX_CONFIG_DIR"] = self._prev_cfg_dir
 
     def test_command_injection_rejected_in_managed_argv(self):
         with self.assertRaises(PolicyError):

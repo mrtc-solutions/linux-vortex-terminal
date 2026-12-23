@@ -350,21 +350,24 @@ class WorkspaceTests(unittest.TestCase):
         from backend.orchestrate import run_turn
         manager = ExecutionManager(self.store)
         manager.workspace = self.workspace
-        result = run_turn(self.store, self.workspace, manager, "whoami", cwd=self.tmp.name, engagement_id=None, conversation_id=None, settings={"profile": "standard", "auto_low_risk": True, "offline": False}, allow_root=ALLOW_ROOT)
-        op_id = result["operation"]["id"]
-        task = result["task"]
-        for _ in range(250):
-            operation = self.store.get_operation(op_id)
-            task = self.workspace.get_task(result["task"]["id"])
-            report = self.workspace.get_report_by_operation(op_id)
-            if operation and operation["status"] not in ("started", "running") and task and task["state"] not in ("EXECUTING", "OBSERVING", "PLANNING") and report:
-                break
-            time.sleep(0.02)
-        self.assertEqual(task["state"], "COMPLETED")
-        self.assertTrue(self.workspace.get_report_by_operation(op_id))
-        exported = self.workspace.export_conversation(result["conversation"]["id"])
-        self.assertGreaterEqual(len(exported["messages"]), 2)
-        self.assertTrue(any("observed" in (m["content"] or "").lower() or "whoami" in (m["content"] or "").lower() or "completed" in (m["content"] or "").lower() for m in exported["messages"]))
+        try:
+            result = run_turn(self.store, self.workspace, manager, "whoami", cwd=self.tmp.name, engagement_id=None, conversation_id=None, settings={"profile": "standard", "auto_low_risk": True, "offline": False}, allow_root=ALLOW_ROOT)
+            op_id = result["operation"]["id"]
+            task = result["task"]
+            for _ in range(250):
+                operation = self.store.get_operation(op_id)
+                task = self.workspace.get_task(result["task"]["id"])
+                report = self.workspace.get_report_by_operation(op_id)
+                if operation and operation["status"] not in ("started", "running") and task and task["state"] not in ("EXECUTING", "OBSERVING", "PLANNING") and report:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(task["state"], "COMPLETED")
+            self.assertTrue(self.workspace.get_report_by_operation(op_id))
+            exported = self.workspace.export_conversation(result["conversation"]["id"])
+            self.assertGreaterEqual(len(exported["messages"]), 2)
+            self.assertTrue(any("observed" in (m["content"] or "").lower() or "whoami" in (m["content"] or "").lower() or "completed" in (m["content"] or "").lower() for m in exported["messages"]))
+        finally:
+            manager.shutdown()
 
     def test_excluded_targets_block_guardian(self):
         from backend.security.guardian import evaluate
@@ -549,7 +552,13 @@ class WorkspaceTests(unittest.TestCase):
         from backend.tools.registry import inventory as tool_inventory
 
         model = {"local": {"state": "unavailable", "models": [], "endpoint": "http://127.0.0.1:11434"}}
+        isolation = {
+            "state": "unavailable", "available": False, "path": None, "version": None,
+            "container_runtime": {"state": "unavailable", "available": False, "path": None, "version": None},
+        }
         with patch("backend.models.router.model_status", return_value=model), patch(
+            "backend.sandbox.isolation_status", return_value=isolation,
+        ), patch(
             "backend.vortex_backend.subprocess.run",
             side_effect=AssertionError("aggregate inventory launched a version process"),
         ) as run:
@@ -895,17 +904,21 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_low_risk_auto_execute_runs_real_command(self):
         from backend.orchestrate import run_turn
-        result = run_turn(self.store, self.workspace, ExecutionManager(self.store), "whoami", cwd=self.tmp.name, engagement_id=None, conversation_id=None, settings={"profile": "standard", "auto_low_risk": True, "offline": False}, allow_root=ALLOW_ROOT)
-        self.assertTrue(result["auto_executed"])
-        self.assertEqual(result["guardian"]["decision"], "auto")
-        op_id = result["operation"]["id"]
-        for _ in range(150):
-            operation = self.store.get_operation(op_id)
-            if operation and operation["status"] not in ("started", "running"):
-                break
-            time.sleep(0.02)
-        self.assertEqual(operation["status"], "succeeded")
-        self.assertTrue((operation["commands"][0].get("stdout") or "").strip())
+        manager = ExecutionManager(self.store)
+        try:
+            result = run_turn(self.store, self.workspace, manager, "whoami", cwd=self.tmp.name, engagement_id=None, conversation_id=None, settings={"profile": "standard", "auto_low_risk": True, "offline": False}, allow_root=ALLOW_ROOT)
+            self.assertTrue(result["auto_executed"])
+            self.assertEqual(result["guardian"]["decision"], "auto")
+            op_id = result["operation"]["id"]
+            for _ in range(150):
+                operation = self.store.get_operation(op_id)
+                if operation and operation["status"] not in ("started", "running"):
+                    break
+                time.sleep(0.02)
+            self.assertEqual(operation["status"], "succeeded")
+            self.assertTrue((operation["commands"][0].get("stdout") or "").strip())
+        finally:
+            manager.shutdown()
 
     def test_stop_all_cancels_running_operation(self):
         from backend.orchestrate import stop_all
@@ -922,18 +935,21 @@ class WorkspaceTests(unittest.TestCase):
         plan["digest"] = plan_digest(plan)
         self.store.save_plan(plan)
         manager = ExecutionManager(self.store)
-        op = manager.start(plan, True, "stop-token", allow_root=ALLOW_ROOT)
-        time.sleep(0.05)
-        class DummySessions:
-            def list(self): return []
-            def kill(self, _id): return False
-        stop_all(manager, DummySessions(), self.workspace)
-        for _ in range(150):
-            result = self.store.get_operation(op["id"])
-            if result and result["status"] not in ("started", "running"):
-                break
-            time.sleep(0.02)
-        self.assertEqual(result["status"], "cancelled")
+        try:
+            op = manager.start(plan, True, "stop-token", allow_root=ALLOW_ROOT)
+            time.sleep(0.05)
+            class DummySessions:
+                def list(self): return []
+                def kill(self, _id): return False
+            stop_all(manager, DummySessions(), self.workspace)
+            for _ in range(150):
+                result = self.store.get_operation(op["id"])
+                if result and result["status"] not in ("started", "running"):
+                    break
+                time.sleep(0.02)
+            self.assertEqual(result["status"], "cancelled")
+        finally:
+            manager.shutdown()
 
 
 class CrashRecoveryTests(unittest.TestCase):

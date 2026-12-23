@@ -307,7 +307,10 @@ def evaluate(plan: dict[str, Any], policy: dict[str, Any] | None = None, engagem
         try:
             from ..sandbox import IsolationManager as _IsolationManager
         except ImportError:
-            from backend.sandbox import IsolationManager as _IsolationManager  # type: ignore
+            try:
+                from sandbox import IsolationManager as _IsolationManager  # type: ignore
+            except ImportError:
+                from backend.sandbox import IsolationManager as _IsolationManager  # type: ignore
         _iso = _IsolationManager()
         isolation_profiles = [_iso.select_profile(spec) for spec in commands]
     except Exception:

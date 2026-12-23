@@ -28,7 +28,10 @@ from urllib.parse import urlsplit
 try:
     from . import scope as scope_mod
 except ImportError:
-    from backend.security import scope as scope_mod  # type: ignore
+    try:
+        from security import scope as scope_mod  # type: ignore
+    except ImportError:
+        from backend.security import scope as scope_mod  # type: ignore
 
 # Adapters whose outbound traffic respects HTTP_PROXY / HTTPS_PROXY and can
 # execute through ScopedEgressProxy (Profile C when netns_proxy is available,
