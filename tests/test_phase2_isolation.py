@@ -250,6 +250,34 @@ class Phase2IsolationUnitTests(unittest.TestCase):
         self.assertEqual(res_d_ok["state"], sandbox.STATE_UNSANDBOXED_APPROVED)
         self.assertTrue(res_d_ok["downgraded"])
 
+    def test_bwrap_binds_tmp_cwd_read_only_without_exposing_tmp(self):
+        fake_backends = _no_backends()
+        fake_backends["bwrap"] = {"available": True, "path": "/usr/bin/bwrap", "error": None}
+        iso_mgr = sandbox.IsolationManager()
+        spec = {"adapter_id": "linux.system.identity", "network_class": "no-network", "privilege": "user"}
+
+        sub = Path(self.tmp.name) / "work"
+        sub.mkdir(parents=True, exist_ok=True)
+        real_sub = os.path.realpath(str(sub))
+        res_tmp = iso_mgr.prepare(["/usr/bin/whoami"], {**spec, "cwd": str(sub)}, backends=fake_backends)
+        argv = res_tmp["argv"]
+        self.assertTrue(res_tmp["allowed"])
+        self.assertEqual(res_tmp["backend"], "bwrap")
+        tmpfs_idx = argv.index("--tmpfs")
+        ro_bind_sub = [i for i in range(len(argv) - 2) if argv[i:i + 3] == ["--ro-bind", real_sub, real_sub]]
+        self.assertEqual(len(ro_bind_sub), 1, argv)
+        self.assertGreater(ro_bind_sub[0], tmpfs_idx)
+        chdir_idx = argv.index("--chdir")
+        self.assertEqual(argv[chdir_idx + 1], real_sub)
+        self.assertGreater(chdir_idx, ro_bind_sub[0])
+
+        res_root_tmp = iso_mgr.prepare(["/usr/bin/whoami"], {**spec, "cwd": "/tmp"}, backends=fake_backends)
+        self.assertFalse(any(res_root_tmp["argv"][i:i + 3] == ["--ro-bind", "/tmp", "/tmp"] for i in range(len(res_root_tmp["argv"]) - 2)))
+
+        home_cwd = os.path.realpath(str(Path(__file__).resolve().parent))
+        res_outside = iso_mgr.prepare(["/usr/bin/whoami"], {**spec, "cwd": home_cwd}, backends=fake_backends)
+        self.assertFalse(any(res_outside["argv"][i:i + 3] == ["--ro-bind", home_cwd, home_cwd] for i in range(len(res_outside["argv"]) - 2)))
+
     def test_execution_manager_records_isolation_and_blocks_when_unavailable(self):
         mgr = ExecutionManager(self.store)
         try:

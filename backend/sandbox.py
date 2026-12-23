@@ -638,7 +638,13 @@ class IsolationManager:
                     "--tmpfs", "/tmp",
                 ]
                 if isinstance(cwd, str) and cwd:
-                    bwrap_argv.extend(["--chdir", cwd])
+                    real_cwd = os.path.realpath(cwd)
+                    # --tmpfs /tmp hides host /tmp; if cwd lives inside /tmp,
+                    # bind only that directory read-only so --chdir succeeds
+                    # without exposing the rest of host /tmp.
+                    if real_cwd.startswith("/tmp/") and os.path.isdir(real_cwd):
+                        bwrap_argv.extend(["--ro-bind", real_cwd, real_cwd])
+                    bwrap_argv.extend(["--chdir", real_cwd])
                 bwrap_argv.extend(["--", *inner])
                 controls.extend(["userns", "netns", "pidns", "mountns", "ipcns", "utsns", "ro_root"])
                 return self._result(
