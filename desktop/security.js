@@ -32,6 +32,8 @@ const GET_ROUTES = [
   new RegExp(`^/api/tasks/${SAFE_ID}/events$`),
   new RegExp(`^/api/reports/assessment/${SAFE_ID}$`),
   new RegExp(`^/api/reports/${SAFE_ID}$`),
+  /^\/api\/local-ai(?:\/(?:runs|environment))?$/,
+  /^\/api\/local-ai\/runs\/[0-9a-f]{32}$/,
   new RegExp('^/api/agent/runs$'),
   new RegExp(`^/api/agent/runs/${SAFE_ID}$`),
   new RegExp(`^/api/agent/runs/${SAFE_ID}/stream$`)
@@ -57,6 +59,7 @@ const POST_ROUTES = [
   new RegExp(`^/api/tasks/${SAFE_ID}/(?:restart|resume|delete|pause)$`),
   new RegExp(`^/api/reports/${SAFE_ID}/(?:delete|rename|edit)$`),
   new RegExp(`^/api/plans/${SAFE_ID}/reject$`),
+  /^\/api\/local-ai\/(?:runs|explain|cancel|session-mode|pull|load|unload|benchmark|benchmark\/cancel|approve|enable)$/,
   new RegExp('^/api/agent/runs$'),
   new RegExp(`^/api/agent/runs/${SAFE_ID}/(?:approve|stop)$`)
 ];

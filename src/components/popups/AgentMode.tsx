@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { apiGet, apiPost, JsonRecord } from '../../services/vortexApi';
+import { AI_MODES, orchestrationNote } from '../../services/localAi';
 import { ErrorLine, GhostButton, PrimaryButton, Section, asRecord, inputCls } from './common';
 
 // Bounded backend agent runs, separate from the advisory-only AI Ops inspector.
 export function AgentMode() {
   const [goal, setGoal] = useState('');
+  const [mode, setMode] = useState('');
   const [steps, setSteps] = useState(5);
   const [runs, setRuns] = useState<JsonRecord[]>([]);
   const [id, setId] = useState('');
@@ -52,7 +54,11 @@ export function AgentMode() {
     <ErrorLine message={error} />
     <textarea aria-label="Agent goal" className={inputCls} value={goal} onChange={e => setGoal(e.target.value)} placeholder="Describe an authorized local goal" />
     <label>Maximum steps (1–10)<input aria-label="Agent maximum steps" type="number" min={1} max={10} className={inputCls} value={steps} onChange={e => setSteps(Math.max(1, Math.min(10, Number(e.target.value) || 1)))} /></label>
-    <PrimaryButton disabled={busy || active || !goal.trim()} onClick={() => void act(() => apiPost<JsonRecord>('/api/agent/runs', { goal: goal.trim(), max_steps: steps }))}>Start bounded run</PrimaryButton>
+    <label>Local AI mode<select aria-label="Agent local AI mode" className={inputCls} value={mode} onChange={e => setMode(e.target.value)}>
+      <option value="">Use my default</option>
+      {AI_MODES.map(item => <option key={item.id} value={item.id}>{item.label} — {item.help}</option>)}
+    </select></label>
+    <PrimaryButton disabled={busy || active || !goal.trim()} onClick={() => void act(() => apiPost<JsonRecord>('/api/agent/runs', { goal: goal.trim(), max_steps: steps, ...(mode ? { ai_mode: mode } : {}) }))}>Start bounded run</PrimaryButton>
     <GhostButton disabled={busy} onClick={() => { setError(''); void refresh(); }}>Refresh runs</GhostButton>
     <Section title="Recorded runs">
       {runs.map(item => <GhostButton key={String(item.id)} disabled={busy} onClick={() => { setPayload({}); setId(String(item.id)); }}>{String(item.goal)} · {String(item.status)}</GhostButton>)}
@@ -66,7 +72,7 @@ export function AgentMode() {
       </div>}
       {run.status !== 'finished' && <GhostButton disabled={busy} onClick={() => void act(() => apiPost<JsonRecord>(`/api/agent/runs/${encodeURIComponent(id)}/stop`))}>Stop agent run</GhostButton>}
       <p className="text-amber-300">Closing this window does not stop a run. Use Stop agent run to cancel it.</p>
-      {events.map(event => <details key={String(event.seq)} open><summary>{String(event.kind)}</summary><pre className="whitespace-pre-wrap break-all select-text">{JSON.stringify(event.payload, null, 2)}</pre></details>)}
+      {events.map(event => <details key={String(event.seq)} open><summary>{String(event.kind)}</summary>{!!orchestrationNote(asRecord(event.payload).orchestration) && <p className="whitespace-pre-wrap text-[var(--theme-primary)]">{orchestrationNote(asRecord(event.payload).orchestration)}</p>}<pre className="whitespace-pre-wrap break-all select-text">{JSON.stringify(event.payload, null, 2)}</pre></details>)}
     </Section>}
   </div>;
 }

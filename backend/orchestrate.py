@@ -71,6 +71,8 @@ def compose_secondary_advisory(primary: dict[str, Any] | None, council: dict[str
     explicit ``fallback.used == False`` marker.
     """
     primary = dict(primary or {})
+    if primary.get("state") in {"running", "deferred"}:
+        return primary  # nothing failed: the orchestrator's review comes later
     if primary.get("state") == "responded":
         # The local router may already have fallen back from a configured or
         # failed primary to another installed advisory model. Preserve that
@@ -172,6 +174,69 @@ def _start_operation(workspace: Any, executor: Any, task_id: str, plan: dict[str
         raise
 
 
+def _intelligence_available(settings: dict[str, Any]) -> bool:
+    """True only when the setting is on and an approved local model is installed."""
+    if settings.get("intelligence_enabled") is False:
+        return False
+    try:
+        try:
+            from .intelligence.governance import approved_models
+        except ImportError:
+            from intelligence.governance import approved_models  # type: ignore
+        return bool(approved_models(settings).get("eligible"))
+    except Exception:
+        return False
+
+
+def _run_intelligence(objective: str, *, settings: dict[str, Any], workspace: Any = None,
+                      store: Any = None, conversation: dict[str, Any] | None = None,
+                      plan: dict[str, Any] | None = None,
+                      operation: dict[str, Any] | None = None,
+                      guardian: dict[str, Any] | None = None,
+                      conversation_id: str | None = None,
+                      message_id: str | None = None,
+                      operation_id: str | None = None,
+                      explicit_profile: str | None = None,
+                      requires_verification: bool = False) -> dict[str, Any] | None:
+    """Best-effort evidence-grounded analysis using existing local models.
+
+    Never touches planning, Guardian or execution. A failure here never
+    prevents the deterministic turn from completing.
+    """
+    try:
+        try:
+            from .intelligence.engine import IntelligenceEngine
+            from .intelligence.profiles import select_profile
+        except ImportError:
+            from intelligence.engine import IntelligenceEngine  # type: ignore
+            from intelligence.profiles import select_profile  # type: ignore
+        profile = select_profile(
+            objective, explicit_profile=explicit_profile,
+            has_operation_evidence=bool(operation and operation.get("commands")),
+            requires_verification=requires_verification,
+        )
+        if profile.profile_id == "creative" and not requires_verification:
+            return None
+        engine = IntelligenceEngine()
+        record = engine.analyse(
+            objective,
+            settings=settings,
+            explicit_profile=explicit_profile,
+            plan=plan,
+            operation=operation,
+            guardian=guardian,
+            conversation=conversation,
+            store=store or (workspace.store if workspace else None),
+            conversation_id=conversation_id,
+            message_id=message_id,
+            operation_id=operation_id,
+            requires_verification=requires_verification,
+        )
+        return record.to_dict()
+    except Exception:
+        return None
+
+
 def _conversation_turn(workspace: Any, request: str, conversation: dict[str, Any], settings: dict[str, Any]) -> dict[str, Any]:
     """Pure conversation: AI provider and arbitration layer.
 
@@ -181,8 +246,10 @@ def _conversation_turn(workspace: Any, request: str, conversation: dict[str, Any
     """
     try:
         from backend.conversation import respond
+        from backend.models import orchestrator
     except ImportError:
         from conversation import respond
+        from models import orchestrator
     history = []
     try:
         history = [
@@ -192,11 +259,16 @@ def _conversation_turn(workspace: Any, request: str, conversation: dict[str, Any
         ][:-1]  # the current user message was just appended
     except Exception:
         history = []
-    result = respond(
-        request, settings, history=history,
-        workspace=workspace, store=workspace.store if workspace else None,
-        conversation_id=conversation["id"],
-    )
+    if orchestrator.owns_conversation(workspace.store, settings, conversation["id"], request):
+        result = orchestrator.answer_conversation(
+            workspace.store, request, settings, conversation_id=conversation["id"], history=history,
+            run_id=settings.get("local_ai_run_id"))
+    else:
+        result = respond(
+            request, settings, history=history,
+            workspace=workspace, store=workspace.store if workspace else None,
+            conversation_id=conversation["id"],
+        )
     if result.get("state") == "responded":
         reply = str(result.get("reply") or "").strip()
     else:
@@ -212,7 +284,38 @@ def _conversation_turn(workspace: Any, request: str, conversation: dict[str, Any
         "ai": {key: result.get(key) for key in ("state", "provider", "provider_name", "model", "free", "latency_ms", "mode") if key in result},
         "arbitration": result.get("arbitration"),
         "historical_contribution": result.get("historical_contribution") or "none",
+        "orchestration": result.get("orchestration"),
     }
+    verification = None
+    if result.get("state") == "responded" and workspace and _intelligence_available(settings):
+        try:
+            try:
+                from .intelligence.profiles import select_profile
+            except ImportError:
+                from intelligence.profiles import select_profile  # type: ignore
+            profile = select_profile(request, requires_verification=settings.get("intelligence_verify_conversation", True) is True)
+            if profile.profile_id in {"research", "data_analysis", "coding", "cybersecurity", "operational_recommendation"}:
+                verification = _run_intelligence(
+                    request, settings=settings, workspace=workspace,
+                    conversation=conversation, conversation_id=conversation["id"],
+                    requires_verification=True,
+                )
+                if verification and verification.get("synthesis", {}).get("answer"):
+                    reply = verification["synthesis"]["answer"]
+                    consulted = [
+                        f"{item.get('provider')}:{item.get('model')}"
+                        for item in (verification.get("models_consulted") or [])
+                        if item.get("state") == "responded"
+                    ]
+                    meta["ai"]["intelligence_verification"] = True
+                    meta["ai"]["provider"] = "vortex-intelligence"
+                    meta["ai"]["provider_name"] = "Vortex Evidence Synthesis"
+                    meta["ai"]["model"] = ", ".join(consulted) or "deterministic-only"
+                    meta["ai"]["mode"] = "local"
+        except Exception:
+            verification = None
+    if verification:
+        meta["verification"] = verification
     assistant = workspace.add_message(conversation["id"], "vortex", reply, meta)
     if result.get("arbitration") and workspace:
         try:
@@ -233,24 +336,30 @@ def _conversation_turn(workspace: Any, request: str, conversation: dict[str, Any
         "ai": {**(meta["ai"]), "attempts": result.get("attempts") or [], "consensus": result.get("consensus")},
         "arbitration": result.get("arbitration"),
         "historical_contribution": result.get("historical_contribution") or "none",
+        "orchestration": result.get("orchestration"),
         "task": None,
         "plan": None,
         "guardian": None,
         "council": None,
         "operation": None,
         "auto_executed": False,
+        "verification": verification,
     }
 
 
 def run_turn(store: Any, workspace: Any, executor: Any, request: str, *, cwd: str | None, engagement_id: str | None, conversation_id: str | None, settings: dict[str, Any], confirm: bool = False, approval_token: str | None = None, allow_root: bool = False, force_plan: bool = False) -> dict[str, Any]:
     try:
         from agents.council import consult
-        from models.router import advise as local_ai_advise, advisory_workers
+        from models import orchestrator
+        from models.orchestrator import advise as local_ai_advise
+        from models.router import advisory_workers
         from security.guardian import evaluate
         from vortex_backend import build_plan
     except ImportError:
         from backend.agents.council import consult
-        from backend.models.router import advise as local_ai_advise, advisory_workers
+        from backend.models import orchestrator
+        from backend.models.orchestrator import advise as local_ai_advise
+        from backend.models.router import advisory_workers
         from backend.security.guardian import evaluate
         from backend.vortex_backend import build_plan
 
@@ -272,6 +381,8 @@ def run_turn(store: Any, workspace: Any, executor: Any, request: str, *, cwd: st
         except ImportError:
             from conversation import classify
         routing = classify(request)
+        if routing.get("category") != "conversation" and orchestrator.is_review_request(store, settings, request, conversation["id"]):
+            routing = {**routing, "category": "conversation", "reason": "pasted material for the selected local AI mode"}
         if routing.get("category") == "conversation":
             result = _conversation_turn(workspace, request, conversation, settings)
             result["routing"] = routing
@@ -294,8 +405,11 @@ def run_turn(store: Any, workspace: Any, executor: Any, request: str, *, cwd: st
     started = time.monotonic()
     council = consult(plan, task, observation=observation)
     latency = int((time.monotonic() - started) * 1000)
-    local_ai = local_ai_advise(request, plan=plan, phase="plan", settings=settings)
+    local_ai = local_ai_advise(store, request, plan=plan, phase="plan", settings=settings,
+                               mode=settings.get("local_ai_task_mode"), conversation_id=conversation["id"], task_id=task["id"])
     local_ai = compose_secondary_advisory(local_ai, council, plan)
+    if settings.get("local_ai_task_mode"):
+        orchestrator.remember_plan_mode(store, plan["id"], settings["local_ai_task_mode"])
     plan_workers = list(plan.get("workers") or [])
     if plan_workers:
         plan_workers = [item for item in plan_workers if item.get("id") != "local-model"]
@@ -451,6 +565,29 @@ def finish_task(workspace: Any, task_id: str, operation: dict[str, Any], plan: d
             })
             workspace.add_memory("task", task_id, explanation, {"operation_id": operation.get("id")})
     final_state = state if state == "PAUSED" else ("REPLANNING" if objective.get("replan") and not objective.get("achieved") else state)
+    verification = None
+    if operation.get("commands"):
+        try:
+            try:
+                from .config import load_settings
+            except ImportError:
+                from config import load_settings  # type: ignore
+            settings = load_settings()
+            if settings.get("intelligence_enabled") is not False:
+                verification = _run_intelligence(
+                    str(plan.get("request") or task.get("request") or ""),
+                    settings=settings,
+                    store=store,
+                    plan=plan,
+                    operation=operation,
+                    conversation_id=task.get("conversation_id"),
+                    operation_id=operation.get("id"),
+                )
+                if verification:
+                    result["verification"] = verification
+                    workspace.update_task(task_id, state=final_state, operation_id=operation.get("id"), result=result)
+        except Exception:
+            verification = None
     workspace.update_task(task_id, state=final_state, operation_id=operation.get("id"), result=result)
     if task.get("conversation_id") and status not in {"started", "running"}:
         extra = " Report generated." if report else ""
@@ -459,6 +596,7 @@ def finish_task(workspace: Any, task_id: str, operation: dict[str, Any], plan: d
             "operation_id": operation.get("id"),
             "report_id": report.get("id") if report else None,
             "status": status,
+            "verification": verification,
         })
     budget = replan_budget(result, depth)
     # The plan that just ran counts as seen, so a follow-up cannot re-propose it.
@@ -520,6 +658,14 @@ def stop_all(executor: Any, sessions: Any, workspace: Any | None = None, remote:
     for session in sessions.list():
         if session.get("status") == "running" and sessions.kill(session["id"]):
             killed_sessions += 1
+    try:
+        try:
+            from backend.models import local_benchmark, orchestrator
+        except ImportError:
+            from models import local_benchmark, orchestrator
+        inferences = orchestrator.cancel_run() + int(local_benchmark.cancel_job())
+    except ImportError:
+        inferences = 0
     paused = 0
     if workspace:
         for task in workspace.interrupted_tasks():
@@ -539,4 +685,5 @@ def stop_all(executor: Any, sessions: Any, workspace: Any | None = None, remote:
         "sessions_killed": killed_sessions,
         "tasks_paused": paused,
         "remote_sessions_closed": remote_closed,
+        "local_ai_cancelled": inferences,
     }

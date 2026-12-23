@@ -57,6 +57,107 @@ export interface AgentReachCapability {
   blastRadius: 'NEGLIGIBLE' | 'LOW' | 'MEDIUM' | 'HIGH';
 }
 
+export interface VerificationEvidenceItem {
+  evidence_id: string;
+  source_type: string;
+  source_reference: string;
+  content: string;
+  timestamp: string;
+  scope: string;
+  content_hash: string;
+  trust_level: string;
+  truncated: boolean;
+  omitted_chars: number;
+  omitted_note: string;
+  injection_suspected: boolean;
+  included_in_model_prompt: boolean;
+  execution_metadata?: Record<string, unknown>;
+}
+
+export interface VerificationClaim {
+  claim_id: string;
+  statement: string;
+  category: string;
+  originating_model: string;
+  role: string;
+  supporting_evidence_ids: string[];
+  contradicting_evidence_ids: string[];
+  verification_method: string;
+  verification_result: string;
+  remaining_uncertainty: string;
+  invalid_citation_ids?: string[];
+  deterministic_check_ids?: string[];
+}
+
+export interface VerificationRecord {
+  record_id: string;
+  objective: string;
+  profile: string;
+  created_at: string;
+  evidence: {
+    objective: string;
+    fingerprint: string;
+    item_count: number;
+    included_count: number;
+    items: VerificationEvidenceItem[];
+    omitted: Record<string, unknown>[];
+    injection_flags: Record<string, unknown>[];
+  };
+  models_consulted: {
+    model: string;
+    provider: string;
+    role: string;
+    state: string;
+    latency_ms: number;
+    evidence_fingerprint: string;
+    evidence_ids_received: string[];
+    unload_requested: boolean;
+    unload_state: string;
+    error: string;
+    response_text: string;
+    claim_count: number;
+  }[];
+  deterministic_checks: {
+    check_id: string;
+    method: string;
+    target: string;
+    outcome: string;
+    expected: string;
+    observed: string;
+    details: string;
+    supporting_evidence_ids: string[];
+    contradicting_evidence_ids: string[];
+  }[];
+  claims: VerificationClaim[];
+  triangulation: {
+    outcome: string;
+    evidence_support: string;
+    resolved_disagreements: Record<string, unknown>[];
+    unresolved_disagreements: Record<string, unknown>[];
+    contradictions: Record<string, unknown>[];
+    claim_verdicts: Record<string, unknown>[];
+    missing_evidence: string[];
+    reasoning: string;
+    model_agreement: string;
+  } | null;
+  synthesis: {
+    answer: string;
+    evidence_support: string;
+    verification_status: string;
+    used_claim_ids: string[];
+    evidence_ids_cited: string[];
+    recommendations: string[];
+    assumptions: string[];
+    evidence_gaps: string[];
+    limitations: string[];
+  } | null;
+  model_roster: Record<string, unknown>[];
+  resource_mode: string;
+  latency_ms: number;
+  peak_memory_kb: number | null;
+  authority_boundary: string;
+}
+
 export interface TerminalLine {
   id: string;
   timestamp: string;
@@ -65,6 +166,7 @@ export interface TerminalLine {
   rawCommand?: string;
   translatedCommand?: string;
   orchestration?: FuzzyConsensusResult;
+  verification?: VerificationRecord;
   tableData?: { headers: string[]; rows: (string | number)[][] };
   meta?: {
     modelName?: string;

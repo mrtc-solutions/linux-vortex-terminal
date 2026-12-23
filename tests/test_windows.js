@@ -138,6 +138,16 @@ assert.strictEqual(
 
 const sidecar = 'http://127.0.0.1:8765';
 assert.strictEqual(isAllowedApiRequest('/api/health', 'GET'), true);
+// The desktop shell must expose every route the Local AI window uses.
+const localRun = 'a'.repeat(32);
+for (const route of ['', '/runs', '/environment', `/runs/${localRun}`]) {
+  assert.strictEqual(isAllowedApiRequest(`/api/local-ai${route}`, 'GET'), true, route);
+}
+for (const action of ['runs', 'explain', 'cancel', 'session-mode', 'pull', 'load', 'unload', 'benchmark', 'benchmark/cancel', 'approve', 'enable']) {
+  assert.strictEqual(isAllowedApiRequest(`/api/local-ai/${action}`, 'POST'), true, action);
+}
+assert.strictEqual(isAllowedApiRequest('/api/local-ai/execute', 'POST'), false);
+assert.strictEqual(isAllowedApiRequest('/api/local-ai/runs/not-an-id', 'GET'), false);
 assert.strictEqual(isAllowedApiRequest('/api/settings', 'POST'), true);
 assert.strictEqual(isAllowedApiRequest('/api/dependencies/plan', 'POST'), true);
 assert.strictEqual(isAllowedApiRequest('/api/ollama/install/cancel', 'POST'), true);

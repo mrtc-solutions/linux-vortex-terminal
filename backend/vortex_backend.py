@@ -22,6 +22,7 @@ import pty
 import queue
 import re
 import secrets
+import select
 import shutil
 import signal
 import socket
@@ -955,6 +956,11 @@ class Store:
         except ImportError:
             from workspace import ensure_schema
         ensure_schema(self)
+        try:
+            from .intelligence.storage import ensure_schema as ensure_intelligence_schema
+        except ImportError:
+            from intelligence.storage import ensure_schema as ensure_intelligence_schema  # type: ignore
+        ensure_intelligence_schema(self)
 
     def reconcile_stale_operations(self) -> int:
         """Close operations that a previous sidecar left mid-flight.
@@ -1082,6 +1088,22 @@ class Store:
     def update_operation(self, operation: dict[str, Any]) -> None:
         with self.lock, self.connect() as db:
             db.execute("UPDATE operations SET started_at=?, ended_at=?, status=?, result_json=? WHERE id=?", (operation.get("started_at"), operation.get("ended_at"), operation["status"], canonical(operation), operation["id"]))
+
+    def attach_review(self, op_id: str, review: dict[str, Any]) -> bool:
+        """Set only ``analysis.local_ai``, in one transaction.
+
+        The review arrives after the operation finished, so writing back a whole
+        stale copy could undo a newer change.
+        """
+        with self.lock, self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT result_json FROM operations WHERE id=?", (op_id,)).fetchone()
+            operation = json.loads(row[0]) if row else {}
+            if not isinstance(operation.get("analysis"), dict):
+                return False
+            operation["analysis"]["local_ai"] = review
+            db.execute("UPDATE operations SET result_json=? WHERE id=?", (canonical(operation), op_id))
+        return True
 
     def get_operation(self, op_id: str) -> dict[str, Any] | None:
         with self.connect() as db:
@@ -1218,6 +1240,14 @@ class Store:
             db.execute("DELETE FROM sessions WHERE COALESCE(ended_at,started_at) < ?", (history_cutoff,))
             db.execute("COMMIT")
         result = {"history_deleted": len(old_ops), "sessions_deleted": old_sessions, "operation_outputs_redacted": output_pruned, "history_days": history_days, "output_days": output_days}
+        try:
+            try:
+                from .intelligence.storage import prune as prune_intelligence
+            except ImportError:
+                from intelligence.storage import prune as prune_intelligence  # type: ignore
+            result.update(prune_intelligence(self, history_cutoff))
+        except Exception:
+            pass
         self.append_audit("retention_pruned", result)
         return result
 
@@ -3259,6 +3289,8 @@ def model_settings_snapshot(settings: dict[str, Any] | None = None, *, offline: 
         "model_timeout_seconds",
         "model_max_parallel",
         "model_keepalive",
+        "local_ai_task_mode",
+        "local_ai_interpret",
     )
     snapshot = {key: source.get(key) for key in keys if key in source}
     if offline is not None:
@@ -3416,6 +3448,10 @@ class ExecutionManager:
     def shutdown(self, timeout: float = 5.0) -> None:
         """Cancel, reap, and join every operation owned by this sidecar."""
         timeout = max(0.5, min(float(timeout), 30.0))
+        try:
+            _load("models.orchestrator").cancel_run(store=self.store)
+        except (ImportError, OSError, sqlite3.Error):
+            pass
         with self.lock:
             self._closing = True
             operation_ids = list(self.cancel_events)
@@ -3705,9 +3741,11 @@ class ExecutionManager:
                 return "systemd unit is not loaded; mutation was not run"
         return None
 
+    # Execution stops at the first required failure, so an operation may hold fewer
+    # results than its plan has commands. strict=False below is deliberate.
     def _collect_adapter_facts(self, plan: dict[str, Any], op: dict[str, Any]) -> dict[str, Any]:
         grouped: dict[str, list[dict[str, Any]]] = {}
-        for spec, command in zip(plan.get("commands", []), op.get("commands", [])):
+        for spec, command in zip(plan.get("commands", []), op.get("commands", []), strict=False):
             adapter_id = spec.get("adapter_id")
             if adapter_id:
                 grouped.setdefault(adapter_id, []).append(command)
@@ -3721,7 +3759,7 @@ class ExecutionManager:
 
     def _collect_artifacts(self, plan: dict[str, Any], op: dict[str, Any]) -> list[dict[str, Any]]:
         artifacts: list[dict[str, Any]] = []
-        for spec, command in zip(plan.get("commands", []), op.get("commands", [])):
+        for spec, command in zip(plan.get("commands", []), op.get("commands", []), strict=False):
             adapter_id = spec.get("adapter_id")
             try:
                 if adapter_id == "security.http.headers":
@@ -3804,7 +3842,7 @@ class ExecutionManager:
                             return
             statuses = [x["status"] for x in op["commands"]]
             required_statuses = [
-                result["status"] for spec, result in zip(plan.get("commands", []), op["commands"])
+                result["status"] for spec, result in zip(plan.get("commands", []), op["commands"], strict=False)
                 if not spec.get("allow_failure", False)
             ]
             if op.get("execution_gate", {}).get("state") == "blocked": op["status"] = "failed"
@@ -3822,12 +3860,19 @@ class ExecutionManager:
             op["facts"] = self._collect_adapter_facts(plan, op)
             op["artifacts"] = self._collect_artifacts(plan, op)
             op["analysis"] = make_analysis(plan, op)
+            review_work = None
             advisory_workers = lambda _value: [{"id": "local-model", "state": "unavailable", "role": "advisory only", "evidence_used": False}]
             try:
                 settings_now = dict(_load("config").load_settings())
                 settings_now.update(op.get("settings_snapshot") or {})
                 router = _load("models.router")
-                local_ai = router.advise(plan.get("request", ""), plan=plan, operation=op, phase="interpret", settings=settings_now)
+                workspace_ref = getattr(self, "workspace", None)
+                owner_task = (workspace_ref.find_task_by_plan(plan["id"]) if workspace_ref is not None else None) or {}
+                local_ai = _load("models.orchestrator").interpret_operation(
+                    self.store, plan, op, settings_now, owner_task.get("conversation_id"), owner_task.get("id"))
+                if local_ai is None:
+                    local_ai = router.advise(plan.get("request", ""), plan=plan, operation=op, phase="interpret", settings=settings_now)
+                review_work = local_ai.pop("_start", None)
                 advisory_workers = router.advisory_workers
                 # When the primary local model did not respond, the agent
                 # council is the honest secondary advisory layer. The task
@@ -3848,6 +3893,8 @@ class ExecutionManager:
             op["analysis"]["workers"] = op["workers"]
             op["analysis"]["next_steps"] = analysis_next_steps(plan, op)
             self.store.update_operation(op)
+            if review_work is not None:
+                threading.Thread(target=review_work, name="vortex-local-review", daemon=True).start()
             self.store.append_audit("operation_finished", {"operation_id": op["id"], "plan_id": plan["id"], "status": op["status"], "output_digest": op["output_digest"]})
             workspace = getattr(self, "workspace", None)
             if workspace is not None:
@@ -4477,8 +4524,8 @@ class VortexHandler(BaseHTTPRequestHandler):
         raw_len = self.headers.get("Content-Length", "0")
         try:
             length = int(raw_len)
-        except (TypeError, ValueError):
-            raise ValueError("invalid content length")
+        except (TypeError, ValueError) as exc:
+            raise ValueError("invalid content length") from exc
         if length < 0 or length > 256 * 1024:
             raise ValueError("request too large")
         payload = json.loads(self.rfile.read(length) or b"{}")
@@ -4649,6 +4696,85 @@ class VortexHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
 
+    def _client_left(self, seconds: float) -> bool:
+        """Wait between stream events, but stop as soon as the client disconnects.
+
+        An event-stream client sends nothing more, so readable means closed.
+        """
+        watch = select.poll()
+        watch.register(self.connection, select.POLLIN | select.POLLHUP | select.POLLERR)
+        return bool(watch.poll(int(seconds * 1000)))
+
+    def _local_ai_options(self, body: dict[str, Any], settings: dict[str, Any]) -> None:
+        """Per-task mode override and a client-chosen run id for live progress."""
+        mode, run_id = self._optional_str(body, "ai_mode"), self._optional_str(body, "ai_run_id")
+        if mode is not None:
+            if mode not in _load("models.orchestrator").MODES:
+                raise ValueError("ai_mode must be auto, fast, specialist, or council")
+            settings["local_ai_task_mode"] = mode
+        if run_id is not None:
+            if not re.fullmatch(r"[0-9a-f]{32}", run_id) or _load("models.orchestrator").get_run(self.store, run_id):
+                raise ValueError("ai_run_id must be a new 32-character hexadecimal id")
+            settings["local_ai_run_id"] = run_id
+
+    def _local_ai_post(self, path: str, body: dict[str, Any]) -> None:
+        """Operator actions on the local orchestrator. None of them executes a command."""
+        orchestrator, registry = _load("models.orchestrator"), _load("models.local_registry")
+        settings = _load("config").load_settings()
+        name = self._text(body, "name")
+        action = path[len("/api/local-ai/"):]
+        try:
+            if action in {"runs", "explain"}:
+                request = self._text(body, "request")
+                if not request or len(request) > 20000:
+                    raise ValueError("request must be 1 to 20000 characters")
+                task, items = orchestrator.split_request(request)
+                options = {"mode": self._optional_str(body, "ai_mode"), "conversation_id": self._optional_str(body, "conversation_id"), "evidence": items}
+                if action == "explain":
+                    return self._json(200, {"decision": orchestrator.explain(self.store, settings, task, **options)})
+                return self._json(202, {"run": orchestrator.start(self.store, settings, task, **options)})
+            if action == "cancel":
+                return self._json(202, {"cancelled": orchestrator.cancel_run(self._optional_str(body, "run_id"))})
+            if action == "session-mode":
+                conversation = self._text(body, "conversation_id")
+                if not conversation or not self.workspace.get_conversation(conversation):
+                    raise ValueError("a known conversation_id is required")
+                registry.set_session_mode(self.store, conversation, self._optional_str(body, "mode"))
+                return self._json(200, {"session_mode": registry.session_mode(self.store, conversation)})
+            if action == "benchmark/cancel":
+                return self._json(202, {"cancelled": _load("models.local_benchmark").cancel_job()})
+            if not name:
+                raise ValueError("model name is required")
+            name = registry.require(name)
+            if action == "pull":
+                if any(item["name"] == name and item["available"] for item in registry.snapshot(self.store, settings)["models"]):
+                    raise ValueError("This model is already installed and verified; nothing was downloaded.")
+                return self._json(202, {"download": _load("models.manager").pull_model(name, queue=True)})
+            if action == "load":
+                return self._json(200, {"model": _load("models.local_runtime").load(self.store, settings, name)})
+            if action == "unload":
+                return self._json(200, {"model": _load("models.local_runtime").unload(settings, name)})
+            if action == "benchmark":
+                capabilities = body.get("capabilities")
+                if capabilities is not None and (not isinstance(capabilities, list) or not all(isinstance(item, str) for item in capabilities)):
+                    raise ValueError("capabilities must be a list of names")
+                return self._json(202, {"benchmark": _load("models.local_benchmark").start_job(self.store, settings, name, capabilities)})
+            if action in {"approve", "enable"}:
+                value = body.get("value")
+                if not isinstance(value, bool):
+                    raise ValueError("value must be true or false")
+                if action == "approve":
+                    registry.approve(self.store, settings, name, value)
+                else:
+                    registry.set_enabled(self.store, name, value)
+                self.store.append_audit(f"local_model_{action}", {"model": name, "value": value})
+                return self._json(200, {"model": next(item for item in registry.snapshot(self.store, settings)["models"] if item["name"] == name)})
+        except Exception as exc:
+            if hasattr(exc, "kind") and hasattr(exc, "detail"):  # OllamaError
+                return self._json(409, {"error": {"code": f"ollama_{exc.kind}", "message": redact(exc.detail)}})
+            raise
+        return self._json(404, {"error": {"code": "not_found", "message": "unknown local AI action"}})
+
     def do_GET(self) -> None:
         if not self._guard_request(): return
         parsed = urllib.parse.urlparse(self.path); path = parsed.path
@@ -4701,6 +4827,22 @@ class VortexHandler(BaseHTTPRequestHandler):
                 load_settings = _load("config").load_settings
                 providers_manager = _load("providers.manager").manager()
                 return self._json(200, {"diagnostics": providers_manager.diagnostics(load_settings())})
+            if path == "/api/local-ai":
+                settings = _load("config").load_settings()
+                payload = _load("models.orchestrator").status(self.store, settings)
+                payload["benchmark"] = _load("models.local_benchmark").job()
+                conversation = (urllib.parse.parse_qs(parsed.query).get("conversation_id") or [""])[0][:80]
+                payload["session_mode"] = _load("models.local_registry").session_mode(self.store, conversation)
+                return self._json(200, {"local_ai": payload})
+            if path == "/api/local-ai/environment":
+                return self._json(200, {"environment": _load("models.local_registry").environment()})
+            if path == "/api/local-ai/runs":
+                return self._json(200, {"runs": _load("models.orchestrator").list_runs(self.store)})
+            if path.startswith("/api/local-ai/runs/"):
+                found = _load("models.orchestrator").get_run(self.store, path.rsplit("/", 1)[-1])
+                if not found:
+                    return self._json(404, {"error": {"code": "not_found", "message": "local AI run not found"}})
+                return self._json(200, {"run": found})
             if path == "/api/ollama":
                 query = urllib.parse.parse_qs(parsed.query)
                 if _query_flag(query, "fresh"):
@@ -4784,7 +4926,8 @@ class VortexHandler(BaseHTTPRequestHandler):
                         self.wfile.flush()
                     except OSError:
                         break
-                    time.sleep(10.0)
+                    if self._client_left(10.0):
+                        break
                 return
             if path.startswith("/api/operations/") and path.endswith("/stream"):
                 op_id = path.split("/")[-2]
@@ -5150,6 +5293,67 @@ class VortexHandler(BaseHTTPRequestHandler):
                 self._write(data)
                 return
             if path == "/api/audit/verify": return self._json(200, {"audit": self.store.verify_audit()})
+            if path == "/api/intelligence/profiles":
+                try:
+                    try:
+                        from .intelligence.profiles import profile_catalog
+                    except ImportError:
+                        from intelligence.profiles import profile_catalog  # type: ignore
+                    return self._json(200, {"profiles": profile_catalog()})
+                except Exception as exc:
+                    return self._json(500, {"error": {"code": "intelligence_error", "message": str(exc)[:200]}})
+            if path == "/api/intelligence/models":
+                try:
+                    try:
+                        from .intelligence.governance import approved_models
+                    except ImportError:
+                        from intelligence.governance import approved_models  # type: ignore
+                    load_settings = _load("config").load_settings
+                    return self._json(200, approved_models(load_settings()))
+                except Exception as exc:
+                    return self._json(500, {"error": {"code": "intelligence_error", "message": str(exc)[:200]}})
+            if path == "/api/intelligence/records":
+                try:
+                    try:
+                        from .intelligence.storage import list_records
+                    except ImportError:
+                        from intelligence.storage import list_records  # type: ignore
+                    return self._json(200, {"records": list_records(self.store, 20)})
+                except Exception as exc:
+                    return self._json(500, {"error": {"code": "intelligence_error", "message": str(exc)[:200]}})
+            if path == "/api/intelligence/feedback":
+                try:
+                    try:
+                        from .intelligence.storage import list_feedback
+                    except ImportError:
+                        from intelligence.storage import list_feedback  # type: ignore
+                    return self._json(200, {"feedback": list_feedback(self.store, 50)})
+                except Exception as exc:
+                    return self._json(500, {"error": {"code": "intelligence_error", "message": str(exc)[:200]}})
+            if path.startswith("/api/intelligence/records/operation/"):
+                try:
+                    try:
+                        from .intelligence.storage import get_record_for_operation
+                    except ImportError:
+                        from intelligence.storage import get_record_for_operation  # type: ignore
+                    record = get_record_for_operation(self.store, path.rsplit("/", 1)[-1])
+                    if record is None:
+                        return self._json(404, {"error": {"code": "not_found", "message": "no verification record for this operation"}})
+                    return self._json(200, {"record": record})
+                except Exception as exc:
+                    return self._json(500, {"error": {"code": "intelligence_error", "message": str(exc)[:200]}})
+            if path.startswith("/api/intelligence/records/"):
+                try:
+                    try:
+                        from .intelligence.storage import get_record
+                    except ImportError:
+                        from intelligence.storage import get_record  # type: ignore
+                    record = get_record(self.store, path.rsplit("/", 1)[-1])
+                    if record is None:
+                        return self._json(404, {"error": {"code": "not_found", "message": "intelligence record not found"}})
+                    return self._json(200, {"record": record})
+                except Exception as exc:
+                    return self._json(500, {"error": {"code": "intelligence_error", "message": str(exc)[:200]}})
             if path.startswith("/api/plans/"):
                 plan = self.store.get_plan(path.rsplit("/", 1)[-1])
                 if not plan:
@@ -5669,6 +5873,85 @@ class VortexHandler(BaseHTTPRequestHandler):
                     )
                     return self._json(201, {"saved": True, "feedback": rec})
                 return self._json(201, {"saved": True})
+            if path == "/api/intelligence/verify":
+                objective = body.get("objective") or body.get("request")
+                if not isinstance(objective, str) or not objective.strip():
+                    raise ValueError("objective must be a non-empty string")
+                load_settings = _load("config").load_settings
+                settings = load_settings()
+                # Only records actually stored by the deterministic pipeline may
+                # become observed execution evidence. Never accept model- or
+                # caller-fabricated tool outputs, Guardian verdicts or calculations.
+                stored_operation = None
+                stored_plan = None
+                derived_guardian = None
+                supplied_op = body.get("operation")
+                if isinstance(supplied_op, dict) and isinstance(supplied_op.get("id"), str):
+                    stored_operation = self.store.get_operation(supplied_op["id"])
+                supplied_plan = body.get("plan")
+                if isinstance(supplied_plan, dict) and isinstance(supplied_plan.get("id"), str):
+                    stored_plan = self.store.get_plan(supplied_plan["id"])
+                    if stored_plan:
+                        stored_plan = dict(stored_plan)
+                        stored_plan.pop("approval_token", None)
+                        try:
+                            try:
+                                from .security.guardian import evaluate as guardian_evaluate
+                            except ImportError:
+                                from security.guardian import evaluate as guardian_evaluate  # type: ignore
+                            engagement = self.store.get_engagement(stored_plan.get("engagement_id")) if stored_plan.get("engagement_id") else None
+                            derived_guardian = guardian_evaluate(stored_plan, settings, engagement)
+                        except Exception:
+                            derived_guardian = None
+                conversation_id = self._optional_str(body, "conversation_id")
+                if conversation_id and self.workspace and not self.workspace.get_conversation(conversation_id):
+                    conversation_id = None
+                try:
+                    try:
+                        from .intelligence.engine import IntelligenceEngine
+                    except ImportError:
+                        from intelligence.engine import IntelligenceEngine  # type: ignore
+                    engine = IntelligenceEngine()
+                    record = engine.analyse(
+                        objective.strip()[:8000],
+                        settings=settings,
+                        explicit_profile=self._optional_str(body, "profile"),
+                        operation=stored_operation,
+                        plan=stored_plan,
+                        guardian=derived_guardian,
+                        user_files=body.get("user_files") if isinstance(body.get("user_files"), list) else None,
+                        application_records=body.get("application_records") if isinstance(body.get("application_records"), list) else None,
+                        retrieved_documents=body.get("retrieved_documents") if isinstance(body.get("retrieved_documents"), list) else None,
+                        requires_verification=self._flag(body, "requires_verification"),
+                        store=self.store,
+                        conversation_id=conversation_id,
+                    )
+                except Exception as exc:
+                    return self._json(500, {"error": {"code": "intelligence_error", "message": str(exc)[:240]}})
+                return self._json(200, {
+                    "record": record.to_dict(),
+                    "answer": record.synthesis.answer if record.synthesis else "",
+                    "verification_status": (record.triangulation.outcome if record.triangulation else "INSUFFICIENT_EVIDENCE"),
+                })
+            if path == "/api/intelligence/feedback":
+                try:
+                    try:
+                        from .intelligence.feedback import FeedbackEngine
+                    except ImportError:
+                        from intelligence.feedback import FeedbackEngine  # type: ignore
+                    if self._flag(body, "reviewed"):
+                        raise ValueError("reviewed feedback requires explicit human review, not direct API submission")
+                    feedback = FeedbackEngine(self.store).record(
+                        record_id=self._text(body, "record_id"),
+                        category=self._text(body, "category"),
+                        comment=self._optional_str(body, "comment") or "",
+                        rating=int(body["rating"]) if body.get("rating") is not None else None,
+                        claim_ids=body.get("claim_ids") if isinstance(body.get("claim_ids"), list) else None,
+                        evidence_ids=body.get("evidence_ids") if isinstance(body.get("evidence_ids"), list) else None,
+                    )
+                except ValueError as exc:
+                    return self._json(400, {"error": {"code": "bad_request", "message": str(exc)[:200]}})
+                return self._json(201, {"saved": True, "feedback": feedback})
             if path == "/api/feedback":
                 rating = self._bounded_int(body, "rating", 1, 1, 5)
                 correction = redact(self._optional_str(body, "correction") or "")[:2000]
@@ -5697,6 +5980,7 @@ class VortexHandler(BaseHTTPRequestHandler):
                 settings = load_settings()
                 if self._flag(body, "offline"):
                     settings["offline"] = True
+                self._local_ai_options(body, settings)
                 result = run_turn(self.store, self.workspace, self.executor, request.strip(), cwd=self._optional_str(body, "cwd"), engagement_id=self._optional_str(body, "engagement_id"), conversation_id=self._optional_str(body, "conversation_id"), settings=settings, confirm=self._flag(body, "confirm"), approval_token=self._text(body, "approval_token"))
                 return self._json(200, result)
             if path == "/api/agent/runs":
@@ -5708,6 +5992,7 @@ class VortexHandler(BaseHTTPRequestHandler):
                 settings = load_settings()
                 if self._flag(body, "offline"):
                     settings["offline"] = True
+                self._local_ai_options(body, settings)
                 try:
                     result = agent.start_run(self.store, self.workspace, self.executor, goal.strip(), max_steps=body.get("max_steps", agent.DEFAULT_MAX_STEPS), cwd=self._optional_str(body, "cwd"), engagement_id=self._optional_str(body, "engagement_id"), conversation_id=self._optional_str(body, "conversation_id"), settings=settings)
                 except RuntimeError as exc:
@@ -5803,6 +6088,8 @@ class VortexHandler(BaseHTTPRequestHandler):
             if path == "/api/settings":
                 save_settings = _load("config").save_settings
                 return self._json(200, {"settings": save_settings(body if isinstance(body, dict) else {})})
+            if path.startswith("/api/local-ai/"):
+                return self._local_ai_post(path, body)
             if path == "/api/ollama/install":
                 manager = _load("models.manager")
                 confirmed = self._flag(body, "confirm")
@@ -6128,6 +6415,7 @@ def serve(host: str = "127.0.0.1", port: int = 8765, token: str | None = None, f
         # task stuck in EXECUTING forever.
         try:
             handler.workspace.reconcile_orphaned_tasks()
+            _load("models.orchestrator").reconcile_reviews(handler.store)
         except (OSError, sqlite3.Error):
             pass
         try:

@@ -132,6 +132,13 @@ only `/api/` routes. The local preview intentionally has no token and serves the
 renderer and API same-origin; it is development convenience, not a production
 LAN deployment. The sidecar never binds a public interface in desktop mode.
 
+## Local models
+
+`backend/models/orchestrator.py` alone selects the eight orchestrated Ollama
+models. Its output is advisory and never enters the execution pipeline as a
+command. Every local Ollama inference, including the older advisory route, takes
+one process-wide gate. See `LOCAL_AI_ORCHESTRATOR.md`.
+
 ## Asset graph (read-only derived view)
 
 `Workspace.asset_graph()` builds a node/edge graph that is a *projection* of the

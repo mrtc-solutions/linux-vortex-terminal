@@ -296,6 +296,10 @@ export interface TurnOptions {
   confirm?: boolean;
   approval_token?: string;
   offline?: boolean;
+  /* Local orchestrator: mode for this task, and a run id chosen here so the
+     timeline can be followed while the turn is still waiting. */
+  ai_mode?: string;
+  ai_run_id?: string;
   /* WEB_CLOUD runtime only: the stateless Vercel backend receives a bounded
      recent-history window and optional browser-held historical candidates
      for server-side arbitration. Ignored by the local sidecar. */

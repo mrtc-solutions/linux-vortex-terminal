@@ -57,14 +57,60 @@ DEFAULTS = {
     "llamafile_endpoint": "",
     "llamafile_gpu": False,
     "llamafile_timeout_seconds": 20,
+    # Local orchestrator (models/orchestrator.py). "auto" picks the lowest-cost
+    # adequate mode; anything else is an operator override.
+    "local_ai_mode": "auto",
+    "local_ai_council_participants": 2,
+    "local_ai_council_timeout_seconds": 600,
+    "local_ai_council_summary": False,
+    "local_ai_timeout_seconds": 180,
+    "local_ai_memory_reserve_mb": 1024,
+    "local_ai_context_tokens": 2048,
+    "local_ai_max_output_tokens": 384,
+    "local_ai_max_retries": 1,
+    "local_ai_max_downloads": 1,
+    "local_ai_preferred_model": "",
+    "local_ai_allow_fallback": True,
+    "local_ai_fallback_model": "",
+    "local_ai_specialist_coding": "",
+    "local_ai_specialist_security_coding": "",
+    "local_ai_specialist_security_analysis": "",
+    "local_ai_specialist_ids": "",
     "first_run_complete": False,
     "host_tool_access": False,
+    # Evidence-grounded intelligence: uses only installed models approved
+    # through the existing model governance system; never downloads or upgrades.
+    "intelligence_enabled": True,
+    "intelligence_approved_models": "",  # optional comma-separated operator allow-list
+    "intelligence_model_timeout_seconds": 90,
     # Authorized remote desktop. Transports default to verified TLS; plaintext
     # VNC needs this deployment-level opt-in *and* a per-session acknowledgement.
     "remote_desktop_allow_unencrypted": False,
     "remote_desktop_idle_seconds": 900,
     "remote_desktop_max_sessions": 4,
 }
+
+
+LOCAL_AI_MODES = ("auto", "fast", "specialist", "council")
+_LOCAL_AI_BOUNDS = {
+    "local_ai_council_participants": (2, 3),
+    "local_ai_council_timeout_seconds": (60, 1800),
+    "local_ai_timeout_seconds": (20, 900),
+    "local_ai_memory_reserve_mb": (256, 8192),
+    "local_ai_context_tokens": (1024, 4096),
+    "local_ai_max_output_tokens": (64, 1024),
+    "local_ai_max_retries": (0, 2),
+    "local_ai_max_downloads": (1, 2),
+}
+
+
+def _clamp_local_ai(data: dict[str, Any]) -> None:
+    if data.get("local_ai_mode") not in LOCAL_AI_MODES:
+        data["local_ai_mode"] = "auto"
+    for key, (low, high) in _LOCAL_AI_BOUNDS.items():
+        data[key] = max(low, min(int(data[key]), high))
+    # An answer budget as large as the context would leave no room for a question.
+    data["local_ai_max_output_tokens"] = min(data["local_ai_max_output_tokens"], data["local_ai_context_tokens"] // 3)
 
 
 def _load_backend_paths():
@@ -145,6 +191,7 @@ def _load_settings_unlocked() -> dict[str, Any]:
         data[_role] = str(data.get(_role) or "")[:160]
     data["remote_desktop_idle_seconds"] = max(60, min(int(data.get("remote_desktop_idle_seconds") or 900), 86400))
     data["remote_desktop_max_sessions"] = max(1, min(int(data.get("remote_desktop_max_sessions") or 4), 16))
+    _clamp_local_ai(data)
     data["auto_low_risk"] = data["profile"] in {"standard", "expert"}
     data["auto_medium_risk"] = False
     data["allow_root"] = False
@@ -172,6 +219,9 @@ def save_settings(updates: dict[str, Any]) -> dict[str, Any]:
             if key not in DEFAULTS:
                 raise ValueError(f"unknown setting: {key}")
             current[key] = _typed_value(key, value)
+            # A mode the operator did not choose must never be saved silently.
+            if key == "local_ai_mode" and value not in LOCAL_AI_MODES:
+                raise ValueError("local_ai_mode must be auto, fast, specialist, or council")
         if current["privacy_mode"] not in {"local", "hybrid", "cloud"}:
             current["privacy_mode"] = "local"
         if current["profile"] not in {"safe", "standard", "expert"}:
@@ -200,6 +250,7 @@ def save_settings(updates: dict[str, Any]) -> dict[str, Any]:
             current["model_keepalive"] = "15m"
         for _role in ("gguf_primary", "gguf_planner", "gguf_fast", "gguf_specialist"):
             current[_role] = str(current.get(_role) or "")[:160]
+        _clamp_local_ai(current)
         # Safe always confirms. HTTP/settings cannot unlock medium auto-run or root.
         current["auto_low_risk"] = current["profile"] in {"standard", "expert"}
         current["auto_medium_risk"] = False

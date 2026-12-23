@@ -34,6 +34,30 @@ export async function executePlan(planId: string, approvalToken: string): Promis
   return operation;
 }
 
+/** Consecutive failed status checks before a watch gives up. */
+const MAX_POLL_FAILURES = 10;
+
+/** Wait for the background review of an already finished operation. One failed
+    status check must not lose a review that Vortex still stores. */
+export async function watchReview(operationId: string): Promise<JsonRecord | null> {
+  let failures = 0;
+  for (let tries = 0; tries < 950; tries += 1) {
+    await new Promise((resolve) => { window.setTimeout(resolve, 2000); });
+    let payload: Awaited<ReturnType<typeof getOperation>>;
+    try {
+      payload = await getOperation(operationId);
+      failures = 0;
+    } catch (err) {
+      failures += 1;
+      if (failures >= MAX_POLL_FAILURES) throw err;
+      continue;
+    }
+    const review = (((payload.operation || {}) as JsonRecord).analysis as JsonRecord | undefined)?.local_ai as JsonRecord | undefined;
+    if (!review || review.state !== 'running') return review || null;
+  }
+  throw new Error('the review did not finish in time');
+}
+
 export interface WatchOptions {
   onLive?: (operation: OperationDocument) => void;
   /** Extra seconds beyond the command budgets. Default 60, cap 3600 total. */
@@ -97,18 +121,21 @@ export async function watchOperation(
   }
 
   // 2. Bounded polling fallback.
+  let failures = 0;
   let last: OperationDocument = { id: operationId, status: 'running' } as OperationDocument;
   while (Date.now() < deadline) {
     await new Promise((resolve) => { window.setTimeout(resolve, 1000); });
     try {
       const payload = await getOperation(operationId);
+      failures = 0;
       const operation = (payload.operation || {}) as OperationDocument;
       if (!operation || typeof operation !== 'object') continue;
       last = operation;
       if (isTerminal(operation.status)) return operation;
       options.onLive?.(operation);
     } catch (err) {
-      throw err instanceof Error ? err : new Error(String(err));
+      failures += 1;
+      if (failures >= MAX_POLL_FAILURES) throw err instanceof Error ? err : new Error(String(err));
     }
   }
   return last;
@@ -131,7 +158,7 @@ export async function cancelRunningOperation(operationId: string): Promise<void>
   await cancelOperation(operationId);
 }
 
-export async function startTurn(request: string, engagementId?: string): Promise<TurnResult> {
+export async function startTurn(request: string, engagementId?: string, ai: { mode?: string; runId?: string } = {}): Promise<TurnResult> {
   if (isWeb()) {
     // WEB_CLOUD runtime: the Vercel backend is stateless, so the browser
     // supplies its own bounded history window plus any relevant past
@@ -162,7 +189,9 @@ export async function startTurn(request: string, engagementId?: string): Promise
   const turn = await runTurn(request, {
     engagement_id: engagementId,
     conversation_id: conversationId(),
-  });
+    ...(ai.mode ? { ai_mode: ai.mode } : {}),
+    ...(ai.runId ? { ai_run_id: ai.runId } : {}),
+  }, 1900000); // a council on a slow CPU may take many minutes; Stop cancels it
   const conversation = (turn.conversation || {}) as JsonRecord;
   if (typeof conversation.id === 'string') persistConversationId(conversation.id);
   return turn;
