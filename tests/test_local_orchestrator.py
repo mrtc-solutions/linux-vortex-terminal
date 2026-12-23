@@ -585,6 +585,13 @@ class AuditRegressionTests(Base):
         self.assertFalse(ev.quote_supported(finding(quote="failed"), packet))
         self.assertTrue(ev.quote_supported(finding(), packet))
 
+    def test_quote_marks_and_labels_do_not_hide_an_exact_quote(self) -> None:
+        packet = ev.build_packet("q", [{"kind": "log", "content": 'app login user "admin" from \'10.0.0.9\' failed'}])
+        for quote in ("login user \u201cadmin\u201d from \u201810.0.0.9\u2019", "login user 'admin' from", "E1: app login user \\\"admin\\\" from"):
+            self.assertTrue(ev.quote_supported(finding(quote=quote), packet), quote)
+        for quote in ("login user 'root' from", "E1: login user 'admin' from '10.0.0.8'", "login user admin from", "E1: failed"):
+            self.assertFalse(ev.quote_supported(finding(quote=quote), packet), quote)
+
     def test_other_scripts_fit_the_context(self) -> None:
         self.approve(NEXUS, "security_analysis")
         self.approve(GENERAL, "general")

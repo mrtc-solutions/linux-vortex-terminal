@@ -26,7 +26,7 @@ CATEGORIES = (
 
 # More than this rarely fits the output limit, and a cut-off reply is useless.
 MAX_FINDINGS = 3
-_STRINGS = {"type": "array", "items": {"type": "string"}, "maxItems": 5}
+_STRINGS = {"type": "array", "items": {"type": "string"}, "maxItems": 3}
 FINDINGS_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -215,12 +215,14 @@ def unsupported_entities(text: str, source: str) -> list[str]:
 
 
 def _squash(text: str) -> str:
-    return re.sub(r"\s+", " ", text).strip().lower()
+    """Compare words and punctuation, not spacing, case or the style of quote marks."""
+    return re.sub(r"\s+", " ", re.sub(r"\\?[\"'`\u2018\u2019\u201c\u201d]", "'", text)).strip().lower()
 
 
 def quote_supported(finding: dict[str, Any], packet: dict[str, Any]) -> bool:
     """True when the quote occurs literally in an evidence item it cites."""
-    quote = _squash(str(finding.get("evidence_quote") or "")).strip("\"'` .")
+    # Small models often copy the "E1:" label or change the style of quote marks.
+    quote = re.sub(r"^['\s]*e\d{1,2}:\s*", "", _squash(str(finding.get("evidence_quote") or ""))).strip("' .")
     if len(quote) < MIN_QUOTE_CHARS:
         return False
     refs = set(finding.get("evidence_refs") or [])

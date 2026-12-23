@@ -22,6 +22,7 @@ import pty
 import queue
 import re
 import secrets
+import select
 import shutil
 import signal
 import socket
@@ -4682,6 +4683,15 @@ class VortexHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
 
+    def _client_left(self, seconds: float) -> bool:
+        """Wait between stream events, but stop as soon as the client disconnects.
+
+        An event-stream client sends nothing more, so readable means closed.
+        """
+        watch = select.poll()
+        watch.register(self.connection, select.POLLIN | select.POLLHUP | select.POLLERR)
+        return bool(watch.poll(int(seconds * 1000)))
+
     def _local_ai_options(self, body: dict[str, Any], settings: dict[str, Any]) -> None:
         """Per-task mode override and a client-chosen run id for live progress."""
         mode, run_id = self._optional_str(body, "ai_mode"), self._optional_str(body, "ai_run_id")
@@ -4903,7 +4913,8 @@ class VortexHandler(BaseHTTPRequestHandler):
                         self.wfile.flush()
                     except OSError:
                         break
-                    time.sleep(10.0)
+                    if self._client_left(10.0):
+                        break
                 return
             if path.startswith("/api/operations/") and path.endswith("/stream"):
                 op_id = path.split("/")[-2]

@@ -35,6 +35,8 @@
   are told not to obey; replies hold at most three findings, so fewer are cut
   off. The benchmark suite
   is now `vortex-local-2`.
+- The AI operations stream releases its server thread when the window closes,
+  instead of up to 20 seconds later.
 - Added the `Local model evaluation` workflow, which runs each registered model
   with real inference. It approves nothing.
 - Added `scripts/benchmark_local_model.py`, `docs/LOCAL_MODEL_EVALUATION.md` and
