@@ -240,9 +240,19 @@ incrementally for managed focus, keyboard behaviour, and ARIA —
 [component docs](https://www.radix-ui.com/primitives/docs/components). Keep
 Vortex styling in Tailwind. No community registries or unreviewed component
 bundles. Review license, version, bundle cost, keyboard behaviour, and desktop
-compatibility first: production ships a single inlined 738 KB `index.html`, so
+compatibility first: production ships a single inlined ~741 KB `index.html`, so
 bundle cost is a real budget. Background:
 [official shadcn/ui documentation](https://ui.shadcn.com/docs/official).
+
+**Radix decision (recorded).** Evaluated and **not adopted in this pass.** The
+interactions that actually needed managed focus and ARIA semantics — the window
+focus lifecycle and the tab pattern — were implemented natively in roughly 100
+lines with **zero bundle cost** and no new supply-chain surface, which is
+verifiable today. Radix becomes the right choice when the product needs what is
+genuinely expensive to build correctly: popovers and menus with collision-aware
+positioning, nested submenus, typeahead, and `aria-activedescendant` listboxes.
+Adopting it now would add dependencies for behaviour already covered, against a
+production bundle that is a single inlined ~741 KB `index.html`.
 
 **Gate:** UI regression suite plus real Chromium at desktop/tablet/mobile
 viewports; keyboard and accessibility audit; screenshots/review of the real UI;
