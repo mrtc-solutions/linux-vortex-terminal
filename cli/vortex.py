@@ -101,6 +101,27 @@ def _normalize_args(raw):
                 cleaned = cleaned[:separator] + ['--direct-mode'] + cleaned[separator + 1:]
         except ValueError:
             pass
+    # A plan's approval token is `secrets.token_urlsafe`, a url-safe base64 value
+    # that can legitimately begin with '-' (about 1 token in 64). Passed as a
+    # separate argv element, argparse reads that leading dash as another option
+    # and refuses with "argument --approval-token: expected one argument", which
+    # would silently break a correct operator command. These values are opaque,
+    # so bind them inline where argparse cannot reinterpret them. Everything after
+    # `--direct-mode` stays verbatim because it is passed through to the shell.
+    opaque = {'--digest', '--approval-token', '--preflight-digest'}
+    bound, i = [], 0
+    while i < len(cleaned):
+        item = cleaned[i]
+        if item == '--direct-mode':
+            bound.extend(cleaned[i:])
+            break
+        if item in opaque and i + 1 < len(cleaned):
+            bound.append(f'{item}={cleaned[i + 1]}')
+            i += 2
+            continue
+        bound.append(item)
+        i += 1
+    cleaned = bound
     commands = {'ask', 'plan', 'doctor', 'tools', 'adapters', 'artifact', 'backup', 'db', 'migrate', 'undo', 'retention', 'model', 'shell', 'history', 'explain', 'audit', 'report', 'completion', 'theme', 'engagement', 'session', 'run', 'health', 'agents', 'tasks', 'memory', 'learning', 'conversations', 'sandbox', 'plugins', 'benchmark', 'deps', 'serve', 'install', 'turn', 'host-tools', 'mobile', 'desktop', 'palette', 'search', 'dashboard', 'assets', 'bootstrap'}
     if cleaned and cleaned[0] not in commands and not cleaned[0].startswith('-'):
         cleaned.insert(0, '_request')

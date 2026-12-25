@@ -29,11 +29,18 @@ environment cannot supply is labelled **BLOCKED BY PREREQUISITE**, never PASS.
 
 | Layer of proof | Result |
 |---|---|
-| Every gate this sandbox can execute | **PASS.** `final_gates.py` = **10/10 (100%)**; `npm test` = 969 tests + 11 JS suites; production build; **22/22 real-Chromium** browser tests; **5/5 × 3** real-sidecar live UI modes; real `dpkg` package transactions; read-only host acceptance |
+| Every gate this sandbox can execute | **PASS.** `final_gates.py` = **10/10 (100%)**; `npm test` = 970 tests + 11 JS suites; production build; **22/22 real-Chromium** browser tests; **5/5 × 3** real-sidecar live UI modes; real `dpkg` package transactions; read-only host acceptance |
 | `scripts/release_gates.py` (11 real gates) | **3 gates cannot run in this sandbox** — native Electron, real model inference, real VNC target — because three required hosts are unreachable from here. Proven by HTTP probes, not assumed |
 | Those 3 gates at this exact commit | **PASS on CI** — run [`51335660847`](https://github.com/mrtc-solutions/linux-vortex-terminal/actions/runs/51335660847) for `a599815`, step *“All eleven release gates, no skipped checks”* = `success` |
 | Dependency advisories | **Remediated this pass.** `npm audit` went from **6** (1 critical, 3 high) to **0** |
 | Accessibility / keyboard | **Implemented this pass.** Window focus entry/return + Tab containment, real tab pattern with roving focus, launcher grid arrow navigation, and a browser fixture that now fails on console errors and failed requests |
+
+**CI did its job on this branch.** The first real-acceptance run against these
+commits reported **10/11 (90%)**: gate 3 (Python suite) failed on a 1-in-64 flake
+that local runs had missed. The cause was a genuine CLI defect (approval tokens
+beginning with `-`), now fixed and pinned by a deterministic regression test.
+This is exactly why the blocked gates must be run on real infrastructure instead
+of being declared green from a sandbox.
 
 A local `11/11` is therefore not attainable in this container, but the shortfall
 is **infrastructure, not code**: no reachable host serves an Electron binary, a
@@ -60,7 +67,7 @@ Measured on 2026-12-25 from the repository root. `node_modules/`, `dist/`, and
 
 | Check | Result | Evidence |
 |---|---|---|
-| `npm test` | PASS | Exit 0 — **969 tests, `OK (skipped=6)`** in 341.9 s, then all **11** JavaScript suites green (`terminal`, `windows`, `frontend`, `frontend_runtime`, `frontend_auth`, `agents_local_ai`, `hud`, `responsive`, `agent`, `ensure_electron`, `start`). Re-run *after* the dependency update with the same result |
+| `npm test` | PASS | Exit 0 — **970 tests, `OK (skipped=6)`** in 359.2 s, then all **11** JavaScript suites green (`terminal`, `windows`, `frontend`, `frontend_runtime`, `frontend_auth`, `agents_local_ai`, `hud`, `responsive`, `agent`, `ensure_electron`, `start`). Re-run *after* the dependency update with the same result |
 | Skipped tests (enumerated) | FINDING | All 6 are `test_local_real_inference.RealInferenceTests`, gated on `VORTEX_REAL_OLLAMA`/`VORTEX_REAL_MODEL`. `npm test` proves the model **contract**, never real inference — so it does not cover the model gate |
 | `scripts/final_gates.py` | PASS | **`FINAL: 10/10 (100%)`**, exit 0. Includes `unauth_rejected: True`, `traversal_blocked` **6/6**, `allowlist: True`, `role_blocked: True`, offline-safe advisor roster, live HTTP smoke over 11 endpoints, CLI smoke. Its own docstring marks it regression-level (mocked model inference) |
 | Host acceptance script | PASS | `VORTEX_REAL_ACCEPTANCE=1 ./tests/linux_acceptance.sh` exit 0 — real `doctor`, `adapters`, `db integrity` (`sqlite: ok`, audit head valid, `valid: true`), read-only `dpkg --audit`. **`Real read-only acceptance checks completed. No mutation was performed.`** |
@@ -151,6 +158,7 @@ because CI always installs real Mesa and D-Bus. Two consequences:
 | `tests/real_provider_acceptance.py`: named prerequisite message instead of `KeyError` | A missing `VORTEX_REAL_MODEL` produced a raw traceback | `BLOCKED BY PREREQUISITE: …` with exit **1** |
 | `tests/remote_desktop_acceptance.py`: report target signal/exit status and the remedial hint | An empty log made “Qt crashed” indistinguishable from “target never listened” | Now reports `died from SIGSEGV (exit status -11)` + Mesa/D-Bus hint, still exit **3** |
 | `packaging/deb/build.sh`: `SOURCE_DATE_EPOCH` defaults to the commit time | Two builds of identical sources produced different digests, so a recorded digest could not be checked | Two builds with **every input file touched** between them now hash identically |
+| `cli/vortex.py`: opaque run flags (`--digest`, `--approval-token`, `--preflight-digest`) are bound inline before parsing | **Real bug found by CI, not by local runs.** A plan approval token is `secrets.token_urlsafe`, so a measurable share begin with `-` (**3,136 of 200,000 = 1.57%**). Passed as a separate argv element, argparse read that dash as another option and aborted a *correct* operator command with `argument --approval-token: expected one argument`. The old test therefore failed roughly once in 64 runs | Deterministic regression test pins a dashed token; `tests/test_vortex.py` passes, and a dashed token is now parsed then evaluated on its merits instead of being rejected by the parser |
 | `docs/PHASED_ACCEPTANCE_PLAN.md`, `docs/CI.md` | Record verified evidence and correct earlier claims | — |
 
 Two existing browser tests asserted the *old* DOM shape (`dialog > div` was the window
@@ -171,7 +179,7 @@ properties are still checked, and no gate threshold was altered to obtain a pass
    Windows-only test-infrastructure items: this package is Linux-native and CI
    runs Linux.
 4. **Stale test counts.** `STATUS.md`/`README.md` quote “644 Python tests” from
-   the 2026-09-20 record at `b135b0c`. This commit runs **969**. Re-measure
+   the 2026-09-20 record at `b135b0c`. This commit runs **970**. Re-measure
    against the candidate SHA; never carry a count across commits.
 5. **Dangling reference removed.** The earlier draft linked
    `UI_PRODUCT_AND_INTEGRATION_PLAN.md`, which does not exist in this repository.
