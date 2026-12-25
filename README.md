@@ -211,9 +211,10 @@ little for the OS, browser, and Electron — Vite was then OOM-killed at
   `network` errors; GGUF inference errors are no longer converted into
   timeouts and waits are bounded with orphan detachment.
 
-See `docs/STATUS.md` (2026-09-20 validation: 644 Python tests + 11 JS
-suites, `final_gates.py` 10/10, builds at both the 512 MiB and 384 MiB
-caps) and `tests/test_start.js` for the OOM-retry regression tests.
+See `docs/STATUS.md` (2026-12-25 validation: 970 Python tests + 11 JS
+suites, 24 browser tests, `final_gates.py` 10/10, `npm audit` 0; the 2026-09-20
+record with the 512 MiB and 384 MiB build caps is kept below it) and
+`tests/test_start.js` for the OOM-retry regression tests.
 
 ---
 

@@ -89,7 +89,7 @@ export const Memory: React.FC = () => {
         <div className="space-y-1.5">
           <div className="flex gap-1.5">
             <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Title" spellCheck={false} className={inputCls} />
-            <select value={kind} onChange={(e) => setKind(e.target.value)} className={`${inputCls} !w-36 shrink-0`}>
+            <select aria-label="Memory kind" value={kind} onChange={(e) => setKind(e.target.value)} className={`${inputCls} !w-36 shrink-0`}>
               {KINDS.map((entry) => <option key={entry} value={entry}>{entry}</option>)}
             </select>
           </div>

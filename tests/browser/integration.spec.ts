@@ -140,6 +140,40 @@ test('ninth popup does not evict the first; narrow windows remain on screen', as
   await expect(dialog.getByLabel('Restore window')).toBeVisible();
 });
 
+test('narrow viewports keep every header target and the primary action reachable', async ({ page }) => {
+  await boot(page);
+  await page.setViewportSize({ width: 390, height: 844 });
+  // The shell is w-screen/h-screen overflow-hidden, so anything that spills past
+  // the viewport would be clipped with no document-level scrollbar to recover it.
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+
+  // The Run action wraps onto its own line instead of being pushed off-screen.
+  const run = page.getByTitle('Execute (Enter)');
+  const runBox = await run.boundingBox();
+  expect(runBox).not.toBeNull();
+  expect(runBox!.x + runBox!.width).toBeLessThanOrEqual(390);
+  expect(runBox!.y + runBox!.height).toBeLessThanOrEqual(844);
+
+  // Header rows scroll horizontally rather than silently cutting their last item.
+  const inViewport = (locator: ReturnType<Page['locator']>) => locator.evaluate(el => {
+    const rect = el.getBoundingClientRect();
+    return rect.left >= 0 && rect.right <= window.innerWidth;
+  });
+
+  const lastTab = page.locator('header nav button').last();
+  await expect(lastTab).toHaveText('Agent Reach');
+  await lastTab.evaluate(el => el.scrollIntoView({ block: 'nearest', inline: 'center' }));
+  expect(await inViewport(lastTab), 'last navigation tab is reachable by scrolling').toBe(true);
+
+  const dependencies = page.locator('header button', { hasText: 'Dependencies' }).first();
+  await dependencies.evaluate(el => el.scrollIntoView({ block: 'nearest', inline: 'center' }));
+  expect(await inViewport(dependencies), 'Dependencies button is reachable by scrolling').toBe(true);
+
+  // Labels stay on one line, so the header keeps its intended height.
+  const heights = await page.locator('header nav button').evaluateAll(nodes => nodes.map(n => n.getBoundingClientRect().height));
+  expect(Math.max(...heights)).toBeLessThan(30);
+});
+
 test('navigation preserves a delayed turn and resume cannot change its context', async ({ page }) => {
   await boot(page);
   let release!: () => void;
@@ -430,6 +464,29 @@ test('the launcher grid is a single tab stop navigated by arrows', async ({ page
   await expect(gui).toBeFocused();
 });
 
+test('short viewports still reach every launcher entry by scrolling its body', async ({ page }) => {
+  await boot(page);
+  // A 390x600 window shows roughly half the launcher grid; the rest must be
+  // reachable by scrolling inside the window instead of being clipped away.
+  await page.setViewportSize({ width: 390, height: 600 });
+  await page.getByTitle('Vortex Terminal start menu', { exact: true }).click();
+  const launcher = startMenu(page);
+  await expect(launcher).toBeVisible();
+  const lastTile = launcher.getByRole('group', { name: 'Application launchers' }).getByRole('button').last();
+  await expect(lastTile).toHaveAccessibleName(/^About/);
+  await lastTile.scrollIntoViewIfNeeded();
+  const windowBox = await launcher.boundingBox();
+  const tileBox = await lastTile.boundingBox();
+  expect(windowBox).not.toBeNull();
+  expect(tileBox).not.toBeNull();
+  expect(tileBox!.y).toBeGreaterThanOrEqual(windowBox!.y);
+  expect(tileBox!.y + tileBox!.height).toBeLessThanOrEqual(windowBox!.y + windowBox!.height + 1);
+  expect(tileBox!.x + tileBox!.width).toBeLessThanOrEqual(390);
+  await lastTile.click();
+  await expect(page.locator('[role="dialog"]')).toHaveCount(1);
+  await expect(page.locator('[role="dialog"]')).toBeFocused();
+});
+
 test('every launcher popup opens as a named, focused dialog and closes with Escape', async ({ page }) => {
   await boot(page);
   // Host Shell and Remote Sessions drive a real PTY/WebSocket sidecar, so they
@@ -450,6 +507,16 @@ test('every launcher popup opens as a named, focused dialog and closes with Esca
     await expect(dialog, `${label} must expose an accessible name`).toHaveAttribute('aria-label', /\S/);
     await expect(dialog, `${label} must take focus when it opens`).toBeFocused();
     await expect(dialog.getByRole('button', { name: 'Close window' })).toBeVisible();
+
+    // Every dropdown is a native <select>, so the only accessibility contract to
+    // uphold is that none of them is anonymous: a keyboard or screen-reader user
+    // must hear what the control chooses.
+    const selects = dialog.locator('select');
+    for (let index = 0; index < await selects.count(); index++) {
+      const select = selects.nth(index);
+      if (!(await select.isVisible())) continue;
+      await expect(select, `${label} dropdown #${index + 1} must have an accessible name`).toHaveAccessibleName(/\S/);
+    }
 
     await page.keyboard.press('Escape');
     await expect(dialog, `${label} must close on Escape`).toHaveCount(0);

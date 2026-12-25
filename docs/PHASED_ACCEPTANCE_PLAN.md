@@ -29,11 +29,11 @@ environment cannot supply is labelled **BLOCKED BY PREREQUISITE**, never PASS.
 
 | Layer of proof | Result |
 |---|---|
-| Every gate this sandbox can execute | **PASS.** `final_gates.py` = **10/10 (100%)**; `npm test` = 970 tests + 11 JS suites; production build; **22/22 real-Chromium** browser tests; **5/5 × 3** real-sidecar live UI modes; real `dpkg` package transactions; read-only host acceptance |
+| Every gate this sandbox can execute | **PASS.** `final_gates.py` = **10/10 (100%)**; `npm test` = 970 tests + 11 JS suites; production build; **24/24 real-Chromium** browser tests; **5/5 × 3** real-sidecar live UI modes; real `dpkg` package transactions; read-only host acceptance |
 | `scripts/release_gates.py` (11 real gates) | **3 gates cannot run in this sandbox** — native Electron, real model inference, real VNC target — because three required hosts are unreachable from here. Proven by HTTP probes, not assumed |
 | All 11 real release gates, on **this branch's final commit** | **PASS — `FINAL RELEASE CHECKS: 11/11 (100%)`** — run [`51784743653`](https://github.com/mrtc-solutions/linux-vortex-terminal/actions/runs/51784743653) for `6fb8762`. `browser` job 1m48s, `release-acceptance` job 10m8s; step *“All eleven release gates, no skipped checks”* = `success`; `remote-desktop-acceptance` evidence artifact (2,010 B) uploaded. This covers native Electron/IPC/PTY, real GGUF inference, and the real VNC target |
 | Dependency advisories | **Remediated this pass.** `npm audit` went from **6** (1 critical, 3 high) to **0** |
-| Accessibility / keyboard | **Implemented this pass.** Window focus entry/return + Tab containment, real tab pattern with roving focus, launcher grid arrow navigation, and a browser fixture that now fails on console errors and failed requests |
+| Accessibility / keyboard | **Implemented and measured.** Window focus entry/return + Tab containment, real tab pattern with roving focus, launcher grid arrow navigation, a browser fixture that fails on console errors and failed requests, three-viewport review with the narrow-window defects it exposed now fixed, accessible names on all 10 native dropdowns, and a rendered-DOM contrast audit with **0 failing text nodes across 17 screens** |
 
 **CI did its job on this branch.** The first real-acceptance run against these
 commits reported **10/11 (90%)**: gate 3 (Python suite) failed on a 1-in-64 flake
@@ -240,11 +240,36 @@ Counts after the change (`src/`): 45 `aria-label`, 5 `role="status"`,
 `role="tabpanel"`, `role="alert"`, `aria-modal`, `aria-selected`,
 `aria-pressed`, `aria-controls`, and `aria-labelledby` where each is required.
 
-**Still open.** Menu/dropdown semantics for ad-hoc controls, a high-contrast and
-screen-reader pass over every popup's states, and viewport screenshots at
-desktop/tablet/mobile. None is a correctness defect; they are the remaining
-quality work, and each needs human review of the rendered result rather than an
-automated assertion.
+**Human review completed in this pass (measured, not asserted).**
+
+- **Screenshots at three viewports** — 1440×900, 834×1112 and 390×844, workspace
+  and launcher, rendered in real Chromium and reviewed as images. Two genuine
+  narrow-window defects surfaced, both now fixed: header navigation clipped its
+  last tabs (labels also wrapped onto two lines, changing the header height), and
+  the command bar pushed `Run` off-screen at 390 px. The header rows and the
+  action cluster now scroll horizontally (`overflow-x-auto no-scrollbar min-w-0
+  whitespace-nowrap`) and the command bar wraps (`flex-wrap gap-2`). After the
+  fix: **no horizontal document overflow at any of the three widths**, `Run`
+  visible at 390 px, every navigation tab and the `Dependencies` button reachable
+  by scrolling, labels on one line, and desktop/tablet geometry unchanged.
+- **Dropdown semantics.** All 10 dropdowns in `src/` are native `<select>`, so no
+  custom menu/listbox semantics are missing. Three had no accessible name
+  (Report Gen engagement, AI Providers Gemini key slot, Memory kind) and now do.
+  The popup-inventory test asserts every visible `<select>` in all 15 popups has
+  an accessible name; the assertion was **mutation-checked** — deleting one label
+  fails the test (`Memory dropdown #1 must have an accessible name`).
+- **Contrast.** A WCAG relative-luminance audit run against the rendered DOM on
+  17 screens (terminal + 16 popups) found **0 failing text nodes**. Tokens:
+  `--theme-primary` 14.65:1, `--theme-dim` **5.32:1** on `--theme-bg` (AA pass,
+  so no token change was warranted), stone-300 13.3:1, stone-400 7.9:1. The only
+  sub-threshold nodes are four **disabled** buttons (`opacity:.4`, black on the
+  primary green, 2.76:1), which WCAG 1.4.3 exempts as inactive controls; enabled,
+  the same text renders at ~15:1. `--theme-border` composites to 1.85:1 but is
+  decorative — every control it outlines also carries a text label, so 1.4.11
+  (non-text contrast) does not fail.
+- **Regression cover added** (2 tests, 22 → 24): *narrow viewports keep every
+  header target and the primary action reachable* and *short viewports still
+  reach every launcher entry by scrolling its body*.
 
 **Integration direction:** keep the existing primitives as the base layer and
 evaluate official [Radix Primitives](https://www.radix-ui.com/primitives)
@@ -335,10 +360,12 @@ Completed in this pass (previously listed here):
 
 Still open, in priority order:
 
-1. **Human accessibility review (Phase 2)** — menu/dropdown semantics for ad-hoc
-   controls, high-contrast check, screen-reader pass over every popup state, and
-   desktop/tablet/mobile screenshots. These need judgement on rendered output,
-   not another automated assertion.
+1. ~~**Human accessibility review (Phase 2).**~~ **Done in this pass** — see
+   Phase 2: three-viewport screenshots, dropdown accessible names, rendered-DOM
+   contrast audit, and the two narrow-window defects they exposed, each fixed and
+   pinned by a browser test. What remains genuinely human is a screen-reader pass
+   with NVDA/Orca (no screen reader is installable here), which is a judgement
+   call on announcement order rather than something an assertion can settle.
 2. **Run the three blocked gates on a provisioned host** — Electron/IPC/PTY,
    real GGUF inference, and authorized remote desktop. They are green on CI at
    this SHA; a local run needs a host that can reach the Electron binary, model

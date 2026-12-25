@@ -233,6 +233,7 @@ const ProviderRow: React.FC<{
           />
           <span className="font-semibold text-stone-200">Key Slot:</span>
           <select
+            aria-label={`Gemini API key slot for ${id}`}
             className={`${inputCls} max-w-[170px] text-[11px]`}
             value={String(gemini.key_slot)}
             onChange={(e) => onAction(`gemini-${id}`, () => configureGemini(id, undefined, e.target.value))}

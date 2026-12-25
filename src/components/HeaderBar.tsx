@@ -126,7 +126,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
     <header className="border-b border-[var(--theme-border)] bg-[var(--theme-surface)]/90 backdrop-blur-md px-3 py-2 select-none relative z-30 transition-colors">
       <div className="flex flex-wrap items-center justify-between gap-2">
         {/* Left: Start Menu, Branding & Host Status */}
-        <div className="flex items-center space-x-3">
+        <div className="flex items-center space-x-3 min-w-0 max-w-full overflow-x-auto no-scrollbar whitespace-nowrap">
           <button
             onClick={() => {
               onOpenLauncher();
@@ -272,7 +272,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
         </div>
 
         {/* Center / Navigation Tabs */}
-        <nav className="flex items-center space-x-1 font-mono text-xs">
+        <nav className="flex items-center space-x-1 font-mono text-xs overflow-x-auto no-scrollbar min-w-0 whitespace-nowrap">
           <button
             onClick={() => {
               setActiveTab('terminal');
