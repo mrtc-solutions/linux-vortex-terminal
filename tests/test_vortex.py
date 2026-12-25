@@ -116,6 +116,37 @@ class VortexCoreTests(unittest.TestCase):
                                "--digest", "wrong", "--approval-token", "wrong"])
             self.assertEqual(rc, vtx_backend.EXIT_CODES["policy_denied"])
 
+    def test_cli_accepts_an_approval_token_that_starts_with_a_dash(self):
+        # `secrets.token_urlsafe` emits url-safe base64, so roughly one plan token
+        # in 64 begins with '-'. Passed as a separate argv element, argparse read
+        # that dash as another option and refused with "argument --approval-token:
+        # expected one argument", breaking a correct operator command. This test
+        # pins the token deterministically instead of waiting for that 1-in-64 draw.
+        import io
+        from contextlib import redirect_stdout
+
+        from cli import vortex as cli
+
+        dashed = '-dash-led-approval-token-for-regression'
+        env = {
+            "VORTEX_CONFIG_DIR": str(Path(self.tmp.name) / "cli-dash-cfg"),
+            "VORTEX_DATA_DIR": str(Path(self.tmp.name) / "cli-dash-data"),
+        }
+        with patch.dict(os.environ, env):
+            with patch("secrets.token_urlsafe", return_value=dashed):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    self.assertEqual(cli.main(["plan", "--json", "what is my username"]), 0)
+                plan = json.loads(buf.getvalue())["plan"]
+            self.assertEqual(plan["approval_token"], dashed)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli.main(["--yes", "--non-interactive", "run", plan["id"],
+                               "--digest", plan["digest"],
+                               "--approval-token", plan["approval_token"]])
+            self.assertEqual(rc, 0)
+            self.assertIn("[SUCCEEDED]", buf.getvalue())
+
     def test_cli_exits_quietly_when_the_output_pipe_closes_early(self):
         # `vortex tools | head` must not print "Exception ignored ...
         # BrokenPipeError" and must keep a meaningful exit code. The reader is

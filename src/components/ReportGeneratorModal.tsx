@@ -188,6 +188,7 @@ export const ReportGeneratorModal: React.FC<ReportGeneratorModalProps> = ({ onRe
           </button>
           <div className="flex gap-1.5">
             <select
+              aria-label="Engagement to report on"
               value={assessmentId}
               onChange={(e) => setAssessmentId(e.target.value)}
               className="flex-1 bg-black/60 border border-[var(--theme-border)] rounded px-2 py-1 text-stone-200 focus:outline-none"

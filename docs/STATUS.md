@@ -7,7 +7,30 @@ controlled tests.
 **Automated validation is passing:** the Python unittest suite plus JS terminal,
 window-control, frontend smoke, frontend auth, and frontend runtime smoke suites.
 
-## Current validation — 2026-09-20
+## Current validation — 2026-12-25
+
+Measured on the commit that carries these notes (`npm ci` first; `node_modules/`
+and `dist/` are gitignored).
+
+- `npm test` → **PASS**: 970 Python tests plus all 11 JavaScript suites.
+- `python3 -W error::ResourceWarning -X dev -m unittest discover -s tests` →
+  **PASS**: 970 tests, zero `ResourceWarning`s escalated to errors.
+- `python3 scripts/final_gates.py` → **PASS**: `FINAL: 10/10 (100%)`.
+- `npx playwright test` (real Chromium, mocked sidecar) → **PASS**: 24/24,
+  including focus lifecycle, the Local AI tab pattern, launcher grid navigation,
+  three-viewport reachability of the header and command bar, and accessible names
+  on every visible dropdown in all 15 popups.
+- `npm audit` → **0** advisories (`vite` pinned to 7.3.8).
+- UI review on rendered output: 1440×900, 834×1112 and 390×844. The two
+  narrow-window defects it exposed (clipped header tabs, `Run` pushed off-screen
+  at 390 px) are fixed. A rendered-DOM contrast audit over 17 screens found **0
+  failing text nodes**.
+- `scripts/release_gates.py` (11 gates) runs **11/11 on GitHub CI**; three of
+  them (Electron binary, real GGUF weights, Mesa/X11 remote desktop) cannot run
+  in this sandbox and fail honestly with an actionable message rather than
+  skipping.
+
+## Historic validation — 2026-09-20
 
 See [`REAL_DEBUGGING_AND_ACCEPTANCE_PLAN.md`](REAL_DEBUGGING_AND_ACCEPTANCE_PLAN.md)
 for the real-only ten-domain acceptance plan, exact evidence boundary, and

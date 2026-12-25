@@ -1,6 +1,6 @@
 /* Vortex Terminal start menu — a Linux-like launcher grid. Every tile opens a real
    tab or a live sidecar-backed popup. */
-import React from 'react';
+import React, { useRef, useState } from 'react';
 import {
   Activity, BrainCircuit, Crosshair, Database, FileText, FolderDown, History,
   ListChecks, LayoutGrid, MapPin, Monitor, Scale, Settings as SettingsIcon, Terminal as TerminalIcon,
@@ -55,14 +55,47 @@ export const Launcher: React.FC<LauncherProps> = ({ onGoTab, onOpenPopup, onClos
     { label: 'About', hint: 'App + downloads', icon: <Info className="w-5 h-5" />, action: go(() => onOpenPopup('about')) },
   ];
 
+  // Roving tab order across the grid: one tab stop, arrow keys to move.
+  // The column count is read from the rendered grid so the arrows follow the
+  // responsive 3/5-column layout instead of a hard-coded guess.
+  const grid = useRef<HTMLDivElement | null>(null);
+  const [active, setActive] = useState(0);
+  const columns = () => {
+    const style = grid.current ? getComputedStyle(grid.current).gridTemplateColumns : '';
+    const count = style ? style.split(' ').filter(Boolean).length : 0;
+    return count > 0 ? count : 1;
+  };
+  const move = (index: number) => {
+    const next = (index + tiles.length) % tiles.length;
+    setActive(next);
+    const buttons = grid.current ? Array.from(grid.current.querySelectorAll<HTMLElement>('button')) : [];
+    buttons[next]?.focus();
+  };
+  const onKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    const perRow = columns();
+    const map: Record<string, number> = {
+      ArrowRight: active + 1,
+      ArrowLeft: active - 1,
+      ArrowDown: active + perRow,
+      ArrowUp: active - perRow,
+      Home: 0,
+      End: tiles.length - 1,
+    };
+    if (!(event.key in map)) return;
+    event.preventDefault();
+    move(map[event.key]);
+  };
+
   return (
     <div className="p-4">
-      <div className="grid grid-cols-3 sm:grid-cols-5 gap-2">
-        {tiles.map((tile) => (
+      <div ref={grid} role="group" aria-label="Application launchers" className="grid grid-cols-3 sm:grid-cols-5 gap-2" onKeyDown={onKeyDown}>
+        {tiles.map((tile, index) => (
           <button
             key={tile.label}
             onClick={tile.action}
-            className="flex flex-col items-center gap-1 p-3 rounded bg-black/50 border border-[var(--theme-border)] text-stone-300 hover:text-[var(--theme-primary)] hover:border-[var(--theme-primary)] hover:bg-black/70 transition-all cursor-pointer"
+            tabIndex={index === active ? 0 : -1}
+            onFocus={() => setActive(index)}
+            className="flex flex-col items-center gap-1 p-3 rounded bg-black/50 border border-[var(--theme-border)] text-stone-300 hover:text-[var(--theme-primary)] hover:border-[var(--theme-primary)] hover:bg-black/70 transition-all cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--theme-primary)]"
           >
             <span className="text-[var(--theme-primary)]">{tile.icon}</span>
             <span className="font-bold text-[11px]">{tile.label}</span>

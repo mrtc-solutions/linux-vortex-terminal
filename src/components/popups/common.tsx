@@ -27,7 +27,7 @@ export function StateBadge({ state }: { state: string }) {
 export function ErrorLine({ message }: { message: string }) {
   if (!message) return null;
   return (
-    <div className="text-[11px] text-rose-400 p-2 rounded bg-rose-950/20 border border-rose-900/40 whitespace-pre-wrap">
+    <div role="alert" className="text-[11px] text-rose-400 p-2 rounded bg-rose-950/20 border border-rose-900/40 whitespace-pre-wrap">
       {message}
     </div>
   );
@@ -46,7 +46,7 @@ export function PrimaryButton(props: React.ButtonHTMLAttributes<HTMLButtonElemen
   return (
     <button
       {...rest}
-      className={`px-2.5 py-1 rounded bg-[var(--theme-primary)] text-black font-bold text-[11px] hover:opacity-90 disabled:opacity-40 transition-opacity cursor-pointer ${className || ''}`}
+      className={`px-2.5 py-1 rounded bg-[var(--theme-primary)] text-black font-bold text-[11px] hover:opacity-90 disabled:opacity-40 transition-opacity cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--theme-primary)] ${className || ''}`}
     />
   );
 }
@@ -56,7 +56,7 @@ export function GhostButton(props: React.ButtonHTMLAttributes<HTMLButtonElement>
   return (
     <button
       {...rest}
-      className={`px-2.5 py-1 rounded border border-[var(--theme-border)] text-stone-300 font-semibold text-[11px] hover:text-[var(--theme-primary)] disabled:opacity-40 transition-colors cursor-pointer ${className || ''}`}
+      className={`px-2.5 py-1 rounded border border-[var(--theme-border)] text-stone-300 font-semibold text-[11px] hover:text-[var(--theme-primary)] disabled:opacity-40 transition-colors cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--theme-primary)] ${className || ''}`}
     />
   );
 }
@@ -66,7 +66,7 @@ export function DangerButton(props: React.ButtonHTMLAttributes<HTMLButtonElement
   return (
     <button
       {...rest}
-      className={`px-2.5 py-1 rounded border border-rose-900/60 text-rose-300 font-semibold text-[11px] hover:bg-rose-950/40 disabled:opacity-40 transition-colors cursor-pointer ${className || ''}`}
+      className={`px-2.5 py-1 rounded border border-rose-900/60 text-rose-300 font-semibold text-[11px] hover:bg-rose-950/40 disabled:opacity-40 transition-colors cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--theme-primary)] ${className || ''}`}
     />
   );
 }

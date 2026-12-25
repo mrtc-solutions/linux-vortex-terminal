@@ -988,7 +988,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
       </div>
 
       {/* Terminal Input Bar */}
-      <div className="border-t border-[var(--theme-border)] bg-[var(--theme-surface)]/90 px-3 py-2 flex items-center space-x-2">
+      <div className="border-t border-[var(--theme-border)] bg-[var(--theme-surface)]/90 px-3 py-2 flex flex-wrap items-center gap-2">
         <span className="text-[var(--theme-primary)] font-bold flex items-center gap-1 shrink-0 font-mono text-xs">
           <span className="w-1.5 h-1.5 rounded-full inline-block" style={{ backgroundColor: connected ? 'var(--theme-primary)' : '#525252' }} title={connected ? 'Sidecar connected' : 'Sidecar unreachable'} />
           <span>{promptUser}@vortex:{promptCwd}$</span>

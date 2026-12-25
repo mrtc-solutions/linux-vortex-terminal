@@ -37,6 +37,38 @@ interface FrameState {
 const CASCADE_DX = 36;
 const CASCADE_DY = 30;
 
+/** Everything inside a window that a keyboard user can reach. */
+const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+/** Keep Tab inside the window only while the user is tabbing through it.
+ *  These dialogs are non-modal, so focus is never trapped globally: moving
+ *  focus elsewhere by mouse or shortcut still works. */
+function containTabWithinWindow(event: React.KeyboardEvent<HTMLDivElement>): void {
+  if (event.key !== 'Tab') return;
+  const surface = event.currentTarget;
+  const focusable = Array.from(surface.querySelectorAll<HTMLElement>(FOCUSABLE))
+    .filter((element) => element.getClientRects().length > 0);
+  if (focusable.length === 0) {
+    event.preventDefault();
+    surface.focus();
+    return;
+  }
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  const active = document.activeElement;
+  if (event.shiftKey) {
+    if (active === first || active === surface) {
+      event.preventDefault();
+      last.focus();
+    }
+    return;
+  }
+  if (active === last) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
 export const WindowManager: React.FC<WindowManagerProps> = ({ popups, onClose, focusRequest }) => {
   const [frames, setFrames] = useState<Record<string, FrameState>>({});
   const [viewport, setViewport] = useState({ width: window.innerWidth, height: window.innerHeight });
@@ -47,6 +79,11 @@ export const WindowManager: React.FC<WindowManagerProps> = ({ popups, onClose, f
   }, []);
   const drag = useRef<{ id: string; x: number; y: number; left: number; top: number } | null>(null);
   const zCounter = useRef(50);
+  // Focus bookkeeping: each window remembers the control that opened it so the
+  // keyboard user is returned to a sensible place when it closes.
+  const windowNodes = useRef<Record<string, HTMLDivElement | null>>({});
+  const invokers = useRef<Record<string, HTMLElement | null>>({});
+  const openOrder = useRef<string[]>([]);
 
   const bringToFront = useCallback((id: string) => {
     zCounter.current += 1;
@@ -56,6 +93,36 @@ export const WindowManager: React.FC<WindowManagerProps> = ({ popups, onClose, f
       [id]: { ...prev[id], windowState: prev[id]?.windowState || 'normal', z },
     }));
   }, []);
+
+  // Move focus into a window when it opens, and hand focus back to the control
+  // that opened it when it closes. Non-modal: nothing is trapped globally.
+  useEffect(() => {
+    const ids = popups.map((popup) => popup.id);
+    const previous = openOrder.current;
+    const added = ids.filter((id) => !previous.includes(id));
+    const removed = previous.filter((id) => !ids.includes(id));
+    for (const id of added) {
+      const active = document.activeElement;
+      invokers.current[id] = active instanceof HTMLElement ? active : null;
+    }
+    for (const id of removed) {
+      const invoker = invokers.current[id] || null;
+      delete invokers.current[id];
+      // Restore only when focus was actually lost with the closing window,
+      // never stealing it from a control the user has since moved to.
+      const active = document.activeElement;
+      const focusWasLost = !active || active === document.body;
+      if (invoker && focusWasLost && document.contains(invoker)) invoker.focus();
+    }
+    openOrder.current = ids;
+    if (added.length === 0) return;
+    const newest = added[added.length - 1];
+    const frameId = requestAnimationFrame(() => {
+      const node = windowNodes.current[newest];
+      if (node && !node.contains(document.activeElement)) node.focus();
+    });
+    return () => cancelAnimationFrame(frameId);
+  }, [popups]);
 
   // New popups arrive on top; drop state for closed ones.
   useEffect(() => {
@@ -142,15 +209,18 @@ export const WindowManager: React.FC<WindowManagerProps> = ({ popups, onClose, f
         return (
           <div
             key={popup.id}
-            role="dialog"
-            aria-modal="false"
-            aria-label={popup.title}
             className="fixed inset-0 z-50 pointer-events-none"
             style={{ zIndex: 50 + frame.z, display: isMinimized ? 'none' : 'block' }}
             onMouseDown={() => bringToFront(popup.id)}
           >
             <div
-              className="pointer-events-auto absolute flex flex-col rounded-lg overflow-hidden bg-[var(--theme-surface)] border border-[var(--theme-border)] box-glow-strong font-mono"
+              role="dialog"
+              aria-modal="false"
+              aria-label={popup.title}
+              tabIndex={-1}
+              ref={(node) => { windowNodes.current[popup.id] = node; }}
+              onKeyDown={(event) => containTabWithinWindow(event)}
+              className="pointer-events-auto absolute flex flex-col rounded-lg overflow-hidden bg-[var(--theme-surface)] border border-[var(--theme-border)] box-glow-strong font-mono outline-none"
               style={maximized
                 ? { left: 12, right: 12, top: 12, bottom: 12 }
                 : {
@@ -227,7 +297,11 @@ export const WindowManager: React.FC<WindowManagerProps> = ({ popups, onClose, f
 
       {/* Restore tray for minimized windows */}
       {minimized.length > 0 && (
-        <div className="fixed bottom-3 left-1/2 -translate-x-1/2 z-[500] max-w-[calc(100vw-24px)] max-h-[30vh] overflow-auto flex flex-wrap items-center gap-1.5 px-2 py-1.5 rounded-lg bg-black/80 border border-[var(--theme-border)] box-glow font-mono">
+        <div
+          role="group"
+          aria-label="Minimized windows"
+          className="fixed bottom-3 left-1/2 -translate-x-1/2 z-[500] max-w-[calc(100vw-24px)] max-h-[30vh] overflow-auto flex flex-wrap items-center gap-1.5 px-2 py-1.5 rounded-lg bg-black/80 border border-[var(--theme-border)] box-glow font-mono"
+        >
           {minimized.map((popup) => (
             <button
               key={popup.id}

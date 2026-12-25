@@ -1,6 +1,7 @@
 /* Local AI orchestrator: models, modes, interaction timeline, configuration.
    Every value comes from the sidecar, which reads it live from Ollama. */
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { apiGet, apiPost, JsonRecord } from '../../services/vortexApi';
 import { AI_MODES, AiMode, getLocalAi, getLocalAiRun, localAiAction } from '../../services/localAi';
 import { AiTimeline } from '../AiTimeline';
@@ -25,6 +26,22 @@ export function LocalAi() {
   const alive = useRef(true);
   const runId = String(run.id || '');
   const selected = useRef('');
+  const activeTabIndex = Math.max(0, TABS.indexOf(tab));
+
+  // Roving tab order: one tab stop for the whole tablist, arrow keys to move.
+  const onTabKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const keys = ['ArrowRight', 'ArrowLeft', 'Home', 'End'];
+    if (!keys.includes(event.key)) return;
+    event.preventDefault();
+    let next = activeTabIndex;
+    if (event.key === 'ArrowRight') next = (activeTabIndex + 1) % TABS.length;
+    if (event.key === 'ArrowLeft') next = (activeTabIndex - 1 + TABS.length) % TABS.length;
+    if (event.key === 'Home') next = 0;
+    if (event.key === 'End') next = TABS.length - 1;
+    setTab(TABS[next]);
+    const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('[role="tab"]'));
+    buttons[next]?.focus();
+  };
 
   const refresh = useCallback(async () => {
     try {
@@ -96,9 +113,20 @@ export function LocalAi() {
       </div>
       {!!ollama.reason && <ErrorLine message={String(ollama.reason)} />}
       <ErrorLine message={error} />
-      <div role="tablist" className="flex gap-1">
-        {TABS.map((name) => <GhostButton key={name} role="tab" aria-selected={tab === name} className={tab === name ? 'text-[var(--theme-primary)] border-[var(--theme-primary)]' : ''} onClick={() => setTab(name)}>{name}</GhostButton>)}
+      <div role="tablist" aria-label="Local AI sections" className="flex gap-1" onKeyDown={onTabKeyDown}>
+        {TABS.map((name, index) => <GhostButton
+          key={name}
+          id={`localai-tab-${index}`}
+          role="tab"
+          aria-selected={tab === name}
+          aria-controls="localai-panel"
+          tabIndex={tab === name ? 0 : -1}
+          className={tab === name ? 'text-[var(--theme-primary)] border-[var(--theme-primary)]' : ''}
+          onClick={() => setTab(name)}
+        >{name}</GhostButton>)}
       </div>
+
+      <div role="tabpanel" id="localai-panel" aria-labelledby={`localai-tab-${activeTabIndex}`} tabIndex={0} className="space-y-3 outline-none">
 
       {tab === 'Models' && <Section title="Registered local models">
         <p className="text-stone-400">Intended roles are not proof of ability. A model is used only after it passes a benchmark and you approve it.</p>
@@ -213,6 +241,7 @@ export function LocalAi() {
           ].map(([key, value]) => <div key={key} className="contents"><dt className="text-stone-500">{key}</dt><dd className="break-all">{value}</dd></div>)}
         </dl>}
       </Section>}
+      </div>
     </div>
   );
 }
