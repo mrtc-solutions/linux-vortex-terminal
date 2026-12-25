@@ -31,7 +31,7 @@ environment cannot supply is labelled **BLOCKED BY PREREQUISITE**, never PASS.
 |---|---|
 | Every gate this sandbox can execute | **PASS.** `final_gates.py` = **10/10 (100%)**; `npm test` = 970 tests + 11 JS suites; production build; **22/22 real-Chromium** browser tests; **5/5 × 3** real-sidecar live UI modes; real `dpkg` package transactions; read-only host acceptance |
 | `scripts/release_gates.py` (11 real gates) | **3 gates cannot run in this sandbox** — native Electron, real model inference, real VNC target — because three required hosts are unreachable from here. Proven by HTTP probes, not assumed |
-| Those 3 gates at this exact commit | **PASS on CI** — run [`51335660847`](https://github.com/mrtc-solutions/linux-vortex-terminal/actions/runs/51335660847) for `a599815`, step *“All eleven release gates, no skipped checks”* = `success` |
+| All 11 real release gates, on **this branch's final commit** | **PASS — `FINAL RELEASE CHECKS: 11/11 (100%)`** — run [`51784743653`](https://github.com/mrtc-solutions/linux-vortex-terminal/actions/runs/51784743653) for `6fb8762`. `browser` job 1m48s, `release-acceptance` job 10m8s; step *“All eleven release gates, no skipped checks”* = `success`; `remote-desktop-acceptance` evidence artifact (2,010 B) uploaded. This covers native Electron/IPC/PTY, real GGUF inference, and the real VNC target |
 | Dependency advisories | **Remediated this pass.** `npm audit` went from **6** (1 critical, 3 high) to **0** |
 | Accessibility / keyboard | **Implemented this pass.** Window focus entry/return + Tab containment, real tab pattern with roving focus, launcher grid arrow navigation, and a browser fixture that now fails on console errors and failed requests |
 
@@ -45,8 +45,12 @@ of being declared green from a sandbox.
 A local `11/11` is therefore not attainable in this container, but the shortfall
 is **infrastructure, not code**: no reachable host serves an Electron binary, a
 GGUF weight file, or Mesa/X11 packages. Every blocked gate was verified to fail
-honestly (non-zero exit with an actionable message) rather than silently skip,
-and each is green on CI against the same SHA.
+honestly (non-zero exit with an actionable message) rather than silently skip.
+
+**The full eleven gates have since passed on CI against this branch's final
+commit `6fb8762`** (`FINAL RELEASE CHECKS: 11/11 (100%)`), so every domain —
+including native Electron/IPC/PTY, real model inference, and the real VNC
+target — now has commit-matched evidence rather than inference.
 
 ## Verified baseline (this re-audit)
 
@@ -286,7 +290,7 @@ python3 scripts/test_live_ui.py --package  # extracted Debian package
 All three pass (5/5 each). Web-mode isolation and CSP remain covered by
 `final_gates` gate 8 (`unauth_rejected: True`, `traversal_blocked: 6/6`).
 
-### Phase 4 — Native desktop and lifecycle — **BLOCKED here / PASS on CI**
+### Phase 4 — Native desktop and lifecycle — **PASS (CI at `6fb8762`); BLOCKED in this sandbox**
 
 Requires a real Electron binary and a display. Neither is obtainable in this
 sandbox (see prerequisite boundary). The web-side PTY half **is** proven locally:
@@ -294,7 +298,7 @@ sandbox (see prerequisite boundary). The web-side PTY half **is** proven locally
 cleanup on popup close. The Electron/IPC/preload half is green in CI under Xvfb
 at this SHA. Re-run `node tests/native_acceptance.cjs` on a provisioned host.
 
-### Phase 5 — Real model and remote desktop — **BLOCKED here / PASS on CI**
+### Phase 5 — Real model and remote desktop — **PASS (CI at `6fb8762`); BLOCKED in this sandbox**
 
 Real weights (Hugging Face) and a real graphical target (Mesa/X11) are
 unreachable. Both gates are green in CI at this SHA with a pinned CPU GGUF engine,
@@ -307,7 +311,7 @@ fake graphical server was substituted. Both fail here with honest non-zero exits
 Fresh package built, payload and control inspected, real `dpkg --root`
 install/upgrade/remove transactions executed, extracted package serving its
 bundled UI. `scripts/release_gates.py` reports **11/11 (100%)** on CI at this
-exact SHA with retained remote-desktop evidence. Locally 8 of its 11 gates pass;
+branch's commit `6fb8762` with retained remote-desktop evidence. Locally 8 of its 11 gates pass;
 the 3 blocked ones are itemised above. Dependency risk is now zero per
 `npm audit`, and the `.deb` digest is reproducible from a given commit, so a
 recorded digest can be independently re-computed and compared.
