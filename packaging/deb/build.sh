@@ -9,6 +9,21 @@ export PATH
 # Build a real, local CLI .deb. It never installs data, starts a service, or
 # emits a placeholder artifact. Run this on a Linux builder with dpkg-deb.
 root=$(cd "$(dirname "$0")/../.." && pwd)
+
+# Reproducible output: dpkg-deb stamps archive members with the current time, so
+# two builds of identical sources produced different digests. Pinning
+# SOURCE_DATE_EPOCH to the commit time makes the same source tree produce the
+# same .deb byte for byte, which is what makes a recorded digest checkable.
+# An explicit caller value always wins.
+if [[ -z "${SOURCE_DATE_EPOCH:-}" ]]; then
+  if commit_time=$(git -C "$root" log -1 --format=%ct 2>/dev/null) && [[ -n "$commit_time" ]]; then
+    export SOURCE_DATE_EPOCH="$commit_time"
+  fi
+fi
+if [[ -n "${SOURCE_DATE_EPOCH:-}" ]]; then
+  # Fixed staging mtimes keep the payload independent of checkout time too.
+  export TZ=UTC
+fi
 out="${1:-$root/dist/deb}"
 # Single source of truth: backend/vortex_backend.py APP_VERSION. VORTEX_VERSION
 # (set by backend.debbuild) wins when present; the literal is a last-resort

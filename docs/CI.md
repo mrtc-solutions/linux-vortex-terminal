@@ -16,6 +16,8 @@ acceptance run prove different things:
 The exact all-surface procedure, evidence standard, and prerequisite boundary
 are maintained in
 [`docs/REAL_DEBUGGING_AND_ACCEPTANCE_PLAN.md`](REAL_DEBUGGING_AND_ACCEPTANCE_PLAN.md).
+The phase-by-phase gate order and the commit-matched evidence record are in
+[`docs/PHASED_ACCEPTANCE_PLAN.md`](PHASED_ACCEPTANCE_PLAN.md).
 
 ## Recorded real-release result
 

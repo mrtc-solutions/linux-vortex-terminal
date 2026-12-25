@@ -46,6 +46,7 @@ ANSI = {"green": "\033[32m", "red": "\033[31m", "yellow": "\033[33m", "dim": "\0
 DISPLAY_PORT_LOW, DISPLAY_PORT_HIGH = 5900, 5999
 SECURITY_NONE = 1
 SECURITY_VNC_AUTH = 2
+_SIGNAL_NUMBERS = {item.value for item in signal.Signals}
 
 
 def color(text: str, name: str) -> str:
@@ -324,9 +325,24 @@ class QtVncTarget:
                         "with the system packages")
             if "Address already in use" in tail:
                 hint = f" — port {self.port} was taken after the check passed; rerun the suite"
-            raise TargetUnavailable(f"{failure}{hint}. Target log ({self.tmp / 'target.log'}): {tail}") from (
-                None if exited is None else None
-            )
+            # Report how the target died. A silent crash is the difference between
+            # "Qt never initialised here" and "the target started but never listened",
+            # and an operator cannot tell those apart from an empty log alone.
+            silent = tail in ("", "(empty target log)", "(no target log)")
+            detail = (f"Target log ({self.tmp / 'target.log'}): "
+                      f"{tail or '(empty — the target wrote nothing before it stopped)'}")
+            if exited is None:
+                detail += ". The target process is still running but never opened the RFB port"
+            elif exited < 0:
+                number = -exited
+                name = signal.Signals(number).name if number in _SIGNAL_NUMBERS else f"signal {number}"
+                detail += f". The target process died from {name} (exit status {exited})"
+                if silent:
+                    detail += (". A silent crash means Qt could not initialise on this host: install Mesa "
+                               "(Debian: libgl1) and D-Bus (libdbus-1-3), or use --target x11vnc")
+            else:
+                detail += f". The target process exited with status {exited}"
+            raise TargetUnavailable(f"{failure}{hint}. {detail}") from None
 
     def stop(self) -> None:
         if self.process and self.process.poll() is None:

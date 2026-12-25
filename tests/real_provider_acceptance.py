@@ -16,7 +16,21 @@ from backend.models import gguf
 
 
 def main():
-    model = Path(os.environ['VORTEX_REAL_MODEL']).resolve(strict=True)
+    # A missing prerequisite must fail this gate (never skip), but it should name
+    # the prerequisite instead of dying inside os.environ.
+    configured = os.environ.get('VORTEX_REAL_MODEL', '').strip()
+    if not configured:
+        raise SystemExit(
+            'BLOCKED BY PREREQUISITE: VORTEX_REAL_MODEL is not set. This gate needs a real GGUF file\n'
+            'with weights (outside the repository) and a working llama-cpp-python install. A test\n'
+            'engine or a header-only fixture is deliberately not accepted here.'
+        )
+    try:
+        model = Path(configured).resolve(strict=True)
+    except OSError as error:
+        raise SystemExit(f'BLOCKED BY PREREQUISITE: VORTEX_REAL_MODEL={configured} cannot be read ({error})')
+    if not model.is_file():
+        raise SystemExit(f'BLOCKED BY PREREQUISITE: VORTEX_REAL_MODEL={configured} is not a file')
     if model.stat().st_size < 1024 * 1024:
         raise RuntimeError('A real model with weights is required, not a GGUF header fixture')
     with tempfile.TemporaryDirectory(prefix='vortex-provider-') as tmp:

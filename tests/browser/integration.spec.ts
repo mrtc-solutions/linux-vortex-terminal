@@ -1,11 +1,27 @@
 import { test as base, expect, Page } from '@playwright/test';
 
-const test = base.extend<{ uncaughtErrors: void }>({
-  uncaughtErrors: [async ({ page }, use) => {
-    const errors: string[] = [];
-    page.on('pageerror', error => errors.push(error.message));
+const test = base.extend<{ browserHygiene: void }>({
+  browserHygiene: [async ({ page }, use) => {
+    const problems: string[] = [];
+    page.on('pageerror', error => problems.push(`uncaught exception: ${error.message}`));
+    page.on('console', message => {
+      if (message.type() !== 'error') return;
+      const text = message.text();
+      // Chromium logs every non-2xx response as a console error. Several tests
+      // deliberately answer with 500/503 to prove the app surfaces the failure,
+      // so that browser-level notice is expected; application logging is not.
+      if (/Failed to load resource/.test(text)) return;
+      problems.push(`console error: ${text}`);
+    });
+    page.on('requestfailed', request => {
+      const reason = request.failure()?.errorText ?? 'unknown';
+      // A navigation or window close can legitimately cancel an in-flight
+      // request; only genuine network failures are defects here.
+      if (/ERR_ABORTED/.test(reason)) return;
+      problems.push(`request failed: ${request.url()} (${reason})`);
+    });
     await use();
-    expect(errors, 'Uncaught browser errors').toEqual([]);
+    expect(problems, 'No uncaught exceptions, console errors, or failed requests').toEqual([]);
   }, { auto: true }],
 });
 
@@ -115,7 +131,7 @@ test('ninth popup does not evict the first; narrow windows remain on screen', as
   await page.setViewportSize({ width: 375, height: 667 });
   await page.getByTitle('Restore TOOLS', { exact: true }).last().click();
   const dialog = page.getByRole('dialog', { name: 'TOOLS', exact: true });
-  const rect = await dialog.locator(':scope > div').boundingBox();
+  const rect = await dialog.boundingBox();
   expect(rect).not.toBeNull();
   expect(rect!.x).toBeGreaterThanOrEqual(0);
   expect(rect!.x + rect!.width).toBeLessThanOrEqual(375);
@@ -150,11 +166,11 @@ test('titlebar dragging moves a window and clamps at screen edges', async ({ pag
   await boot(page); await open(page, 'Tools');
   const dialog = page.getByRole('dialog', { name: 'TOOLS', exact: true });
   const title = dialog.getByText('TOOLS', { exact: true });
-  const before = await dialog.locator(':scope > div').boundingBox();
+  const before = await dialog.boundingBox();
   const box = await title.boundingBox();
   await page.mouse.move(box!.x + 10, box!.y + 5);
   await page.mouse.down(); await page.mouse.move(5, 5); await page.mouse.up();
-  const after = await dialog.locator(':scope > div').boundingBox();
+  const after = await dialog.boundingBox();
   expect(after!.x).toBeLessThan(before!.x);
   expect(after!.x).toBeGreaterThanOrEqual(16);
   expect(after!.y).toBeGreaterThanOrEqual(16);
@@ -335,4 +351,107 @@ test('a slow answer for an earlier run does not replace the selected run', async
   await page.waitForTimeout(500);
   await expect(page.getByText('answer of b')).toBeVisible();
   await expect(page.getByText('answer of a')).toHaveCount(0);
+});
+
+// ---------------------------------------------------------------------------
+// Keyboard and accessibility regressions. These assert real focus behaviour in
+// Chromium: windows take and return focus, Tab wraps inside a window, and the
+// tablist/launcher grids expose a single tab stop driven by arrow keys.
+// ---------------------------------------------------------------------------
+
+const startMenu = (page: Page) => page.getByRole('dialog', { name: 'VORTEX TERMINAL START MENU', exact: true });
+
+test('opening a window takes focus, Tab wraps inside it, and Escape returns focus', async ({ page }) => {
+  await boot(page);
+  const trigger = page.getByTitle('Vortex Terminal start menu', { exact: true });
+  await trigger.focus();
+  await trigger.press('Enter');
+  const launcher = startMenu(page);
+  await expect(launcher).toBeVisible();
+  await expect(launcher, 'focus must move into the dialog that just opened').toBeFocused();
+
+  // Tab from the last control stays inside the window.
+  await launcher.getByRole('button', { name: /^About / }).focus();
+  await page.keyboard.press('Tab');
+  await expect(launcher.getByRole('button', { name: 'Minimize window' })).toBeFocused();
+
+  // Shift+Tab from the first control wraps to the last.
+  await page.keyboard.press('Shift+Tab');
+  await expect(launcher.getByRole('button', { name: /^About / })).toBeFocused();
+
+  // Escape closes the window and hands focus back to the control that opened it.
+  await page.keyboard.press('Escape');
+  await expect(launcher).toBeHidden();
+  await expect(trigger, 'focus must return to the invoking control').toBeFocused();
+});
+
+test('the Local AI tablist is a single tab stop driven by arrow keys', async ({ page }) => {
+  await boot(page);
+  await open(page, 'Local AI');
+  const dialog = page.getByRole('dialog', { name: 'LOCAL AI ORCHESTRATOR', exact: true });
+  const tablist = dialog.getByRole('tablist', { name: 'Local AI sections' });
+  const models = tablist.getByRole('tab', { name: 'Models', exact: true });
+  const run = tablist.getByRole('tab', { name: 'Run', exact: true });
+
+  await expect(models).toHaveAttribute('aria-selected', 'true');
+  await expect(models).toHaveAttribute('tabindex', '0');
+  await expect(run, 'unselected tabs must not be a second tab stop').toHaveAttribute('tabindex', '-1');
+
+  await models.focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(run).toHaveAttribute('aria-selected', 'true');
+  await expect(run).toBeFocused();
+  await expect(models).toHaveAttribute('tabindex', '-1');
+
+  await page.keyboard.press('End');
+  await expect(tablist.getByRole('tab', { name: 'Environment', exact: true })).toBeFocused();
+  await expect(dialog.getByRole('tabpanel')).toHaveAttribute('aria-labelledby', 'localai-tab-3');
+});
+
+test('the launcher grid is a single tab stop navigated by arrows', async ({ page }) => {
+  await boot(page);
+  await page.getByTitle('Vortex Terminal start menu', { exact: true }).click();
+  const launcher = startMenu(page);
+  await expect(launcher).toBeVisible();
+  const grid = launcher.getByRole('group', { name: 'Application launchers' });
+  const gui = grid.getByRole('button', { name: /^GUI / });
+  const agent = grid.getByRole('button', { name: /^Agent Mode / });
+
+  await gui.focus();
+  await expect(gui).toHaveAttribute('tabindex', '0');
+  await page.keyboard.press('ArrowRight');
+  await expect(agent).toBeFocused();
+  await expect(agent).toHaveAttribute('tabindex', '0');
+  await expect(gui).toHaveAttribute('tabindex', '-1');
+
+  await page.keyboard.press('End');
+  await expect(grid.getByRole('button', { name: /^About / })).toBeFocused();
+  await page.keyboard.press('Home');
+  await expect(gui).toBeFocused();
+});
+
+test('every launcher popup opens as a named, focused dialog and closes with Escape', async ({ page }) => {
+  await boot(page);
+  // Host Shell and Remote Sessions drive a real PTY/WebSocket sidecar, so they
+  // are exercised against a live backend by tests/browser-live/acceptance.spec.ts
+  // instead of being asserted against mocks here.
+  const popups = [
+    'Agent Mode', 'Dependencies', 'Tasks', 'Scope', 'Tools', 'Models', 'AI Providers',
+    'System', 'Conversations', 'Memory', 'Settings', 'Local AI', 'AI Ops', 'Help', 'About',
+  ];
+  for (const label of popups) {
+    await page.getByTitle('Vortex Terminal start menu', { exact: true }).click();
+    const launcher = startMenu(page);
+    await expect(launcher).toBeVisible();
+    await launcher.getByRole('button', { name: new RegExp(`^${label} `) }).click();
+
+    const dialog = page.locator('[role="dialog"]');
+    await expect(dialog, `${label} must open exactly one window`).toHaveCount(1);
+    await expect(dialog, `${label} must expose an accessible name`).toHaveAttribute('aria-label', /\S/);
+    await expect(dialog, `${label} must take focus when it opens`).toBeFocused();
+    await expect(dialog.getByRole('button', { name: 'Close window' })).toBeVisible();
+
+    await page.keyboard.press('Escape');
+    await expect(dialog, `${label} must close on Escape`).toHaveCount(0);
+  }
 });
